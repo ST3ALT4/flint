@@ -2,7 +2,7 @@
   description = "flint dev environment";
 
   inputs = {
-    nixpkgs.url = "github:NixOS/nixpkgs/nixos-25.05";
+    nixpkgs.url = "nixpkgs";
     flake-utils.url = "github:numtide/flake-utils";
   };
 
@@ -27,3 +27,4 @@
         };
       });
 }
+
