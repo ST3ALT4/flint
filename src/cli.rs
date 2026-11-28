@@ -27,14 +27,6 @@ pub struct InitArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Skip creating .envrc (created with `use flake` by default if missing)
-    #[arg(long)]
-    pub no_envrc: bool,
-
-    /// Skip generating flake.lock via `nix flake lock`
-    #[arg(long)]
-    pub no_lock: bool,
-
     /// Overwrite an existing flake.nix even if it has no flint markers
     #[arg(long)]
     pub force: bool,

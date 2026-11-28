@@ -10,16 +10,16 @@ pub const MANAGED_START: &str = "# flint:managed-start";
 pub const MANAGED_END: &str = "# flint:managed-end";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FlakeWriteMode {
+pub enum FlakeOutcome {
     Created,
     UpdatedMarkers,
     Overwritten,
 }
 
-#[derive(Debug, Clone)]
-pub struct WriteOutcome {
-    pub flake_mode: FlakeWriteMode,
-    pub envrc_created: bool,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GitOutcome {
+    Tracked,
+    GitError(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -133,25 +133,24 @@ pub fn merge_managed_block(existing: &str, packages: &[String]) -> Option<String
     Some(updated)
 }
 
-/// Writes or updates `flake.nix` and optionally creates `.envrc` if missing.
-pub fn write_flake_and_envrc(
+/// Writes or updates `flake.nix`
+pub fn write_flake(
     flake_path: &Path,
     project_name: &str,
     channel: &str,
     packages: &[String],
-    create_envrc: bool,
     force_overwrite: bool,
     confirm_overwrite: impl FnOnce(&Path) -> Result<bool>,
-) -> Result<WriteOutcome> {
+) -> Result<FlakeOutcome> {
     let (content, flake_mode) = if flake_path.exists() {
         let existing = fs::read_to_string(flake_path)
             .with_context(|| format!("Failed to read existing {}", flake_path.display()))?;
         if let Some(merged) = merge_managed_block(&existing, packages) {
-            (merged, FlakeWriteMode::UpdatedMarkers)
+            (merged, FlakeOutcome::UpdatedMarkers)
         } else if force_overwrite || confirm_overwrite(flake_path)? {
             (
                 render_flake(project_name, channel, packages),
-                FlakeWriteMode::Overwritten,
+                FlakeOutcome::Overwritten,
             )
         } else {
             bail!(
@@ -162,7 +161,7 @@ pub fn write_flake_and_envrc(
     } else {
         (
             render_flake(project_name, channel, packages),
-            FlakeWriteMode::Created,
+            FlakeOutcome::Created,
         )
     };
 
@@ -174,24 +173,47 @@ pub fn write_flake_and_envrc(
     fs::write(flake_path, content)
         .with_context(|| format!("Failed to write {}", flake_path.display()))?;
 
+    Ok(flake_mode)
+}
+
+pub fn generate_envrc(flake_path: &Path) -> Result<bool> {
     let mut envrc_created = false;
-    if create_envrc {
-        let envrc_dir = flake_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        let envrc_path = envrc_dir.join(".envrc");
-        if !envrc_path.exists() {
-            fs::write(&envrc_path, "use flake\n")
-                .with_context(|| format!("Failed to write {}", envrc_path.display()))?;
-            envrc_created = true;
-        }
+    let envrc_dir = flake_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let envrc_path = envrc_dir.join(".envrc");
+    if !envrc_path.exists() {
+        fs::write(&envrc_path, "use flake\n")
+            .with_context(|| format!("Failed to write {}", envrc_path.display()))?;
+        envrc_created = true;
     }
 
-    Ok(WriteOutcome {
-        flake_mode,
-        envrc_created,
-    })
+    Ok(envrc_created)
+}
+
+// If the project is tracked by git it needs to track flake.nix first before
+// flake.lock is generated and also add .direnv in .gitignore
+pub fn git_tracked(dir: &Path) -> GitOutcome {
+    // maybe have a struct in scanner which will detect the .git/
+    // and we dont have to search for dir here again
+    match Command::new("git")
+        .args(["add", "flake.nix"])
+        .current_dir(dir)
+        .output()
+    {
+        Ok(output) if output.status.success() => GitOutcome::Tracked,
+        Ok(output) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            let message = if stderr.is_empty() {
+                format!("`git add flake.lock` exited with status {}", output.status)
+            } else {
+                stderr
+            };
+            GitOutcome::GitError(message)
+        }
+        Err(err) => GitOutcome::GitError(err.to_string()),
+    }
 }
 
 /// Runs `nix flake lock` in `dir` to generate or update `flake.lock`.
@@ -227,18 +249,16 @@ mod tests {
         let flake_path = tmp.path().join("flake.nix");
         let packages = vec!["python3".to_string(), "uv".to_string()];
 
-        let outcome = write_flake_and_envrc(
+        let outcome = write_flake(
             &flake_path,
             "my-app",
             "nixos-unstable",
             &packages,
-            true,
             false,
             |_| Ok(false),
         )
         .unwrap();
-        assert_eq!(outcome.flake_mode, FlakeWriteMode::Created);
-        assert!(outcome.envrc_created);
+        assert_eq!(outcome, FlakeOutcome::Created);
 
         let initial = fs::read_to_string(&flake_path).unwrap();
         assert!(initial.contains("description = \"my-app dev environment\";"));
@@ -260,17 +280,16 @@ mod tests {
         fs::write(&flake_path, customized).unwrap();
 
         let next_packages = vec!["go".to_string(), "gopls".to_string(), "uv".to_string()];
-        let outcome2 = write_flake_and_envrc(
+        let outcome2 = write_flake(
             &flake_path,
             "my-app",
             "nixos-unstable",
             &next_packages,
-            true,
             false,
             |_| Ok(false),
         )
         .unwrap();
-        assert_eq!(outcome2.flake_mode, FlakeWriteMode::UpdatedMarkers);
+        assert_eq!(outcome2, FlakeOutcome::UpdatedMarkers);
 
         let updated = fs::read_to_string(&flake_path).unwrap();
         assert!(updated.contains("gopls"));

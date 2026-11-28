@@ -10,8 +10,8 @@ use clap::Parser;
 use cli::{Cli, Commands, InitArgs};
 use console::style;
 use generator::{
-    collect_packages, generate_flake_lock, merge_managed_block, render_flake,
-    write_flake_and_envrc, FlakeWriteMode, LockOutcome,
+    collect_packages, generate_envrc, generate_flake_lock, git_tracked, merge_managed_block,
+    render_flake, write_flake, FlakeOutcome, GitOutcome, LockOutcome,
 };
 use prompt::{prompt_overwrite_existing, prompt_selections};
 use registry::print_supported_list;
@@ -42,8 +42,6 @@ fn run_init(args: InitArgs) -> Result<()> {
 
     let cfg = config::load_or_init(true)?;
     let channel = &cfg.nixpkgs_channel;
-    let create_envrc = cfg.create_envrc && !args.no_envrc;
-    let generate_lock = cfg.generate_lock && !args.no_lock;
 
     let detected = scan_project(&cwd)?;
     if detected.is_empty() {
@@ -71,20 +69,19 @@ fn run_init(args: InitArgs) -> Result<()> {
         return Ok(());
     }
 
-    let outcome = write_flake_and_envrc(
+    let outcome = write_flake(
         &flake_path,
         project_name,
         channel,
         &packages,
-        create_envrc,
         args.force,
         prompt_overwrite_existing,
     )?;
 
-    let action = match outcome.flake_mode {
-        FlakeWriteMode::Created => "Created",
-        FlakeWriteMode::UpdatedMarkers => "Updated managed packages in",
-        FlakeWriteMode::Overwritten => "Overwrote",
+    let action = match outcome {
+        FlakeOutcome::Created => "Created",
+        FlakeOutcome::UpdatedMarkers => "Updated managed packages in",
+        FlakeOutcome::Overwritten => "Overwrote",
     };
 
     println!(
@@ -95,30 +92,45 @@ fn run_init(args: InitArgs) -> Result<()> {
         packages.join(", ")
     );
 
-    if outcome.envrc_created {
-        println!(
-            "{} .envrc (with `use flake`)",
-            style("Created").green().bold()
-        );
+    match generate_envrc(&cwd) {
+        Ok(_) => {
+            println!(
+                "{} created (with `use flake`)",
+                style(".envrc").green().bold()
+            );
+        }
+        Err(err) => {
+            eprintln!("Failed to generate .envrc: {}", err);
+        }
     }
 
-    if generate_lock {
-        match generate_flake_lock(&cwd) {
-            LockOutcome::Generated => {
-                println!("{} flake.lock", style("Generated").green().bold());
-            }
-            LockOutcome::NixNotFound => {
-                eprintln!(
-                    "{} `nix` not found in PATH; skipped generating flake.lock",
-                    style("Warning:").yellow().bold()
-                );
-            }
-            LockOutcome::Failed(err) => {
-                eprintln!(
-                    "{} failed to generate flake.lock: {err}",
-                    style("Warning:").yellow().bold()
-                );
-            }
+    match git_tracked(&cwd) {
+        GitOutcome::Tracked => {
+            println!(
+                "{} found, started tracking flake.nix",
+                style(".git").green().bold()
+            );
+        }
+        GitOutcome::GitError(err) => {
+            eprint!("{}: {err}", style("Warning:").yellow().bold());
+        }
+    }
+
+    match generate_flake_lock(&cwd) {
+        LockOutcome::Generated => {
+            println!("{} flake.lock", style("Generated").green().bold());
+        }
+        LockOutcome::NixNotFound => {
+            eprintln!(
+                "{} `nix` not found in PATH; skipped generating flake.lock",
+                style("Warning:").yellow().bold()
+            );
+        }
+        LockOutcome::Failed(err) => {
+            eprintln!(
+                "{} failed to generate flake.lock: {err}",
+                style("Warning:").yellow().bold()
+            );
         }
     }
 
