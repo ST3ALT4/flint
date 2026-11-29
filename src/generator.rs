@@ -176,13 +176,9 @@ pub fn write_flake(
     Ok(flake_mode)
 }
 
-pub fn generate_envrc(flake_path: &Path) -> Result<bool> {
+pub fn generate_envrc(cwd: &Path) -> Result<bool> {
     let mut envrc_created = false;
-    let envrc_dir = flake_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let envrc_path = envrc_dir.join(".envrc");
+    let envrc_path = cwd.join(".envrc");
     if !envrc_path.exists() {
         fs::write(&envrc_path, "use flake\n")
             .with_context(|| format!("Failed to write {}", envrc_path.display()))?;
@@ -258,6 +254,8 @@ mod tests {
             |_| Ok(false),
         )
         .unwrap();
+
+        let _ = generate_envrc(&tmp.path());
         assert_eq!(outcome, FlakeOutcome::Created);
 
         let initial = fs::read_to_string(&flake_path).unwrap();
