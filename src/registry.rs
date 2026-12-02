@@ -33,6 +33,53 @@ pub struct LanguageSpec {
     pub manifests: &'static [ManifestRule],
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct ToolSpec {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub manifests: &'static [&'static str],
+    pub extensions: &'static [&'static str],
+    pub packages: &'static [&'static str],
+}
+
+pub static TOOL_REGISTRY: &[ToolSpec] = &[
+    ToolSpec {
+        id: "just",
+        display_name: "just (task runner)",
+        manifests: &["Justfile", "justfile"],
+        extensions: &[],
+        packages: &["just"],
+    },
+    ToolSpec {
+        id: "make",
+        display_name: "GNU Make",
+        manifests: &["Makefile", "GNUmakefile"],
+        extensions: &[],
+        packages: &["gnumake"],
+    },
+    ToolSpec {
+        id: "task",
+        display_name: "Task (go-task)",
+        manifests: &["Taskfile.yml", "Taskfile.yaml"],
+        extensions: &[],
+        packages: &["go-task"],
+    },
+    ToolSpec {
+        id: "protobuf",
+        display_name: "Protobuf / Buf",
+        manifests: &["buf.yaml", "buf.gen.yaml"],
+        extensions: &["proto"],
+        packages: &["protobuf", "buf"],
+    },
+    ToolSpec {
+        id: "pre-commit",
+        display_name: "pre-commit",
+        manifests: &[".pre-commit-config.yaml"],
+        extensions: &[],
+        packages: &["pre-commit"],
+    },
+];
+
 pub static REGISTRY: &[LanguageSpec] = &[
     LanguageSpec {
         id: LanguageId::Python,
@@ -44,6 +91,16 @@ pub static REGISTRY: &[LanguageSpec] = &[
                 id: "uv",
                 label: "uv (python3 + uv)",
                 packages: &["python3", "uv"],
+            },
+            ToolchainOption {
+                id: "poetry",
+                label: "Poetry (python3 + poetry)",
+                packages: &["python3", "poetry"],
+            },
+            ToolchainOption {
+                id: "pdm",
+                label: "PDM (python3 + pdm)",
+                packages: &["python3", "pdm"],
             },
             ToolchainOption {
                 id: "pip",
@@ -67,6 +124,16 @@ pub static REGISTRY: &[LanguageSpec] = &[
                 extra_packages: &[],
             },
             ManifestRule {
+                filename: "poetry.lock",
+                suggested_toolchain: Some("poetry"),
+                extra_packages: &[],
+            },
+            ManifestRule {
+                filename: "pdm.lock",
+                suggested_toolchain: Some("pdm"),
+                extra_packages: &[],
+            },
+            ManifestRule {
                 filename: "environment.yml",
                 suggested_toolchain: Some("conda"),
                 extra_packages: &[],
@@ -77,8 +144,18 @@ pub static REGISTRY: &[LanguageSpec] = &[
                 extra_packages: &[],
             },
             ManifestRule {
+                filename: "Pipfile",
+                suggested_toolchain: Some("pip"),
+                extra_packages: &[],
+            },
+            ManifestRule {
                 filename: "requirements.txt",
                 suggested_toolchain: Some("pip"),
+                extra_packages: &[],
+            },
+            ManifestRule {
+                filename: ".python-version",
+                suggested_toolchain: None,
                 extra_packages: &[],
             },
         ],
@@ -104,12 +181,17 @@ pub static REGISTRY: &[LanguageSpec] = &[
             ManifestRule {
                 filename: "CMakeLists.txt",
                 suggested_toolchain: None,
-                extra_packages: &["cmake", "ninja"],
+                extra_packages: &["cmake", "ninja", "pkg-config"],
             },
             ManifestRule {
                 filename: "meson.build",
                 suggested_toolchain: None,
-                extra_packages: &["meson", "ninja"],
+                extra_packages: &["meson", "ninja", "pkg-config"],
+            },
+            ManifestRule {
+                filename: "compile_commands.json",
+                suggested_toolchain: None,
+                extra_packages: &[],
             },
         ],
     },
@@ -130,11 +212,23 @@ pub static REGISTRY: &[LanguageSpec] = &[
                 packages: &["rustup"],
             },
         ],
-        manifests: &[ManifestRule {
-            filename: "Cargo.toml",
-            suggested_toolchain: None,
-            extra_packages: &[],
-        }],
+        manifests: &[
+            ManifestRule {
+                filename: "rust-toolchain.toml",
+                suggested_toolchain: Some("rustup"),
+                extra_packages: &[],
+            },
+            ManifestRule {
+                filename: "rust-toolchain",
+                suggested_toolchain: Some("rustup"),
+                extra_packages: &[],
+            },
+            ManifestRule {
+                filename: "Cargo.toml",
+                suggested_toolchain: None,
+                extra_packages: &[],
+            },
+        ],
     },
     LanguageSpec {
         id: LanguageId::JavaScript,
@@ -162,8 +256,23 @@ pub static REGISTRY: &[LanguageSpec] = &[
                 label: "Node.js + Yarn (nodejs + yarn)",
                 packages: &["nodejs", "yarn"],
             },
+            ToolchainOption {
+                id: "deno",
+                label: "Deno (deno)",
+                packages: &["deno"],
+            },
         ],
         manifests: &[
+            ManifestRule {
+                filename: "deno.json",
+                suggested_toolchain: Some("deno"),
+                extra_packages: &[],
+            },
+            ManifestRule {
+                filename: "deno.jsonc",
+                suggested_toolchain: Some("deno"),
+                extra_packages: &[],
+            },
             ManifestRule {
                 filename: "bun.lockb",
                 suggested_toolchain: Some("bun"),
@@ -189,6 +298,11 @@ pub static REGISTRY: &[LanguageSpec] = &[
                 suggested_toolchain: Some("npm"),
                 extra_packages: &[],
             },
+            ManifestRule {
+                filename: "tsconfig.json",
+                suggested_toolchain: None,
+                extra_packages: &["typescript"],
+            },
         ],
     },
     LanguageSpec {
@@ -201,11 +315,23 @@ pub static REGISTRY: &[LanguageSpec] = &[
             label: "Go (go + gopls)",
             packages: &["go", "gopls"],
         }],
-        manifests: &[ManifestRule {
-            filename: "go.mod",
-            suggested_toolchain: Some("go"),
-            extra_packages: &[],
-        }],
+        manifests: &[
+            ManifestRule {
+                filename: "go.mod",
+                suggested_toolchain: Some("go"),
+                extra_packages: &[],
+            },
+            ManifestRule {
+                filename: ".golangci.yml",
+                suggested_toolchain: None,
+                extra_packages: &["golangci-lint"],
+            },
+            ManifestRule {
+                filename: ".golangci.yaml",
+                suggested_toolchain: None,
+                extra_packages: &["golangci-lint"],
+            },
+        ],
     },
     LanguageSpec {
         id: LanguageId::Zig,
@@ -217,11 +343,18 @@ pub static REGISTRY: &[LanguageSpec] = &[
             label: "Zig (zig + zls)",
             packages: &["zig", "zls"],
         }],
-        manifests: &[ManifestRule {
-            filename: "build.zig",
-            suggested_toolchain: Some("zig"),
-            extra_packages: &[],
-        }],
+        manifests: &[
+            ManifestRule {
+                filename: "build.zig",
+                suggested_toolchain: Some("zig"),
+                extra_packages: &[],
+            },
+            ManifestRule {
+                filename: "build.zig.zon",
+                suggested_toolchain: Some("zig"),
+                extra_packages: &[],
+            },
+        ],
     },
     LanguageSpec {
         id: LanguageId::Java,
@@ -266,10 +399,15 @@ pub static REGISTRY: &[LanguageSpec] = &[
 ];
 
 pub fn find_by_extension(ext: &str) -> Option<&'static LanguageSpec> {
-    let lower = ext.to_ascii_lowercase();
     REGISTRY
         .iter()
-        .find(|spec| spec.extensions.iter().any(|e| *e == lower))
+        .find(|spec| spec.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+}
+
+pub fn find_tool_by_extension(ext: &str) -> Option<&'static ToolSpec> {
+    TOOL_REGISTRY
+        .iter()
+        .find(|tool| tool.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
 }
 
 pub fn print_supported_list() {
@@ -295,4 +433,20 @@ pub fn print_supported_list() {
         }
         println!();
     }
+
+    println!("Supported dev tools (auto-detected by manifest/extension):\n");
+    for tool in TOOL_REGISTRY {
+        let mut triggers: Vec<&str> = Vec::new();
+        triggers.extend_from_slice(tool.manifests);
+        for ext in tool.extensions {
+            triggers.push(ext);
+        }
+        println!(
+            "  {:<20} -> {} [triggers: {}]",
+            tool.display_name,
+            tool.packages.join(", "),
+            triggers.join(", ")
+        );
+    }
+    println!();
 }

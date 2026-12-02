@@ -45,10 +45,7 @@ pub fn nixpkgs_url(channel: &str) -> String {
 pub fn collect_packages(selections: &[Selection]) -> Vec<String> {
     let mut set = BTreeSet::new();
     for sel in selections {
-        for &pkg in sel.toolchain.packages {
-            set.insert(pkg.to_string());
-        }
-        for &pkg in &sel.extra_packages {
+        for &pkg in &sel.packages {
             set.insert(pkg.to_string());
         }
     }
@@ -67,9 +64,25 @@ fn format_managed_block(indent: &str, packages: &[String]) -> String {
     lines.join("\n")
 }
 
+fn format_user_packages_block(indent: &str, user_packages: &[String]) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!("{indent}userPackages = with pkgs; ["));
+    for pkg in user_packages {
+        lines.push(format!("{indent}  {pkg}"));
+    }
+    lines.push(format!("{indent}];"));
+    lines.join("\n")
+}
+
 /// Renders a fresh, minimal flake.nix using nixpkgs + flake-utils.
-pub fn render_flake(project_name: &str, channel: &str, packages: &[String]) -> String {
+pub fn render_flake(
+    project_name: &str,
+    channel: &str,
+    packages: &[String],
+    user_packages: &[String],
+) -> String {
     let managed_block = format_managed_block("        ", packages);
+    let user_block = format_user_packages_block("        ", user_packages);
     let escaped_name = project_name.replace('\\', "\\\\").replace('"', "\\\"");
     let nixpkgs_input_url = nixpkgs_url(channel);
     format!(
@@ -89,8 +102,7 @@ pub fn render_flake(project_name: &str, channel: &str, packages: &[String]) -> S
 {managed_block}
 
         # Add your own packages here; flint will preserve this list on re-runs.
-        userPackages = with pkgs; [
-        ];
+{user_block}
       in
       {{
         devShells.default = pkgs.mkShell {{
@@ -133,12 +145,69 @@ pub fn merge_managed_block(existing: &str, packages: &[String]) -> Option<String
     Some(updated)
 }
 
-/// Writes or updates `flake.nix`
+/// Appends new packages to an existing `userPackages = with pkgs; [ ... ];` list
+/// without duplicating or removing entries already present.
+pub fn merge_user_packages(existing: &str, extra_packages: &[String]) -> String {
+    if extra_packages.is_empty() {
+        return existing.to_string();
+    }
+
+    let Some(header_idx) = existing.find("userPackages = with pkgs; [") else {
+        return existing.to_string();
+    };
+    let line_start = existing[..header_idx]
+        .rfind('\n')
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let indent = &existing[line_start..header_idx];
+    if !indent.chars().all(|c| c == ' ' || c == '\t') {
+        return existing.to_string();
+    }
+
+    let open_bracket_idx = header_idx + "userPackages = with pkgs; [".len();
+    let Some(rel_close) = existing[open_bracket_idx..].find("];") else {
+        return existing.to_string();
+    };
+    let close_idx = open_bracket_idx + rel_close;
+    let body = &existing[open_bracket_idx..close_idx];
+
+    let existing_tokens: Vec<&str> = body.split_whitespace().collect();
+    let to_add: Vec<&String> = extra_packages
+        .iter()
+        .filter(|pkg| !existing_tokens.contains(&pkg.as_str()))
+        .collect();
+    if to_add.is_empty() {
+        return existing.to_string();
+    }
+
+    let mut new_body = String::from(body);
+    if !new_body.ends_with('\n') {
+        new_body.push('\n');
+    } else if new_body.ends_with(&format!("\n{indent}")) {
+        // Trim trailing indent before ]; so we insert items cleanly and restore indent after.
+        let new_len = new_body.len() - indent.len();
+        new_body.truncate(new_len);
+    }
+
+    for pkg in to_add {
+        new_body.push_str(&format!("{indent}  {pkg}\n"));
+    }
+    new_body.push_str(indent);
+
+    let mut updated = String::with_capacity(existing.len() + new_body.len());
+    updated.push_str(&existing[..open_bracket_idx]);
+    updated.push_str(&new_body);
+    updated.push_str(&existing[close_idx..]);
+    updated
+}
+
+/// Writes or updates `flake.nix`.
 pub fn write_flake(
     flake_path: &Path,
     project_name: &str,
     channel: &str,
     packages: &[String],
+    user_packages: &[String],
     force_overwrite: bool,
     confirm_overwrite: impl FnOnce(&Path) -> Result<bool>,
 ) -> Result<FlakeOutcome> {
@@ -146,10 +215,13 @@ pub fn write_flake(
         let existing = fs::read_to_string(flake_path)
             .with_context(|| format!("Failed to read existing {}", flake_path.display()))?;
         if let Some(merged) = merge_managed_block(&existing, packages) {
-            (merged, FlakeOutcome::UpdatedMarkers)
+            (
+                merge_user_packages(&merged, user_packages),
+                FlakeOutcome::UpdatedMarkers,
+            )
         } else if force_overwrite || confirm_overwrite(flake_path)? {
             (
-                render_flake(project_name, channel, packages),
+                render_flake(project_name, channel, packages, user_packages),
                 FlakeOutcome::Overwritten,
             )
         } else {
@@ -160,7 +232,7 @@ pub fn write_flake(
         }
     } else {
         (
-            render_flake(project_name, channel, packages),
+            render_flake(project_name, channel, packages, user_packages),
             FlakeOutcome::Created,
         )
     };
@@ -177,32 +249,67 @@ pub fn write_flake(
 }
 
 pub fn generate_envrc(cwd: &Path) -> Result<bool> {
-    let mut envrc_created = false;
     let envrc_path = cwd.join(".envrc");
     if !envrc_path.exists() {
         fs::write(&envrc_path, "use flake\n")
             .with_context(|| format!("Failed to write {}", envrc_path.display()))?;
-        envrc_created = true;
+        return Ok(true);
     }
-
-    Ok(envrc_created)
+    Ok(false)
 }
 
-// If the project is tracked by git it needs to track flake.nix first before
-// flake.lock is generated and also add .direnv in .gitignore
-pub fn git_tracked(dir: &Path) -> GitOutcome {
-    // maybe have a struct in scanner which will detect the .git/
-    // and we dont have to search for dir here again
+/// Ensures `.direnv/` is ignored in `<repo_root>/.gitignore`.
+/// Returns `Ok(true)` if `.gitignore` was created or modified, `Ok(false)` if already ignored.
+pub fn ensure_direnv_gitignored(repo_root: &Path) -> Result<bool> {
+    let gitignore_path = repo_root.join(".gitignore");
+    let existing = if gitignore_path.exists() {
+        fs::read_to_string(&gitignore_path)
+            .with_context(|| format!("Failed to read {}", gitignore_path.display()))?
+    } else {
+        String::new()
+    };
+
+    let already_ignored = existing.lines().any(|line| {
+        let trimmed = line.trim();
+        matches!(trimmed, ".direnv" | ".direnv/" | "/.direnv" | "/.direnv/")
+    });
+    if already_ignored {
+        return Ok(false);
+    }
+
+    let mut updated = existing;
+    if !updated.is_empty() && !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(".direnv/\n");
+    fs::write(&gitignore_path, updated)
+        .with_context(|| format!("Failed to write {}", gitignore_path.display()))?;
+    Ok(true)
+}
+
+/// Stages `flake.nix` inside `repo_root` so Nix flakes can evaluate untracked files in git repos.
+pub fn git_tracked(repo_root: &Path, flake_path: &Path) -> GitOutcome {
+    let canon_repo = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
+    let canon_flake = fs::canonicalize(flake_path).unwrap_or_else(|_| flake_path.to_path_buf());
+    let target = canon_flake
+        .strip_prefix(&canon_repo)
+        .unwrap_or(&canon_flake);
+
     match Command::new("git")
-        .args(["add", "flake.nix"])
-        .current_dir(dir)
+        .arg("add")
+        .arg(target)
+        .current_dir(&canon_repo)
         .output()
     {
         Ok(output) if output.status.success() => GitOutcome::Tracked,
         Ok(output) => {
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let message = if stderr.is_empty() {
-                format!("`git add flake.lock` exited with status {}", output.status)
+                format!(
+                    "`git add {}` exited with status {}",
+                    target.display(),
+                    output.status
+                )
             } else {
                 stderr
             };
@@ -250,12 +357,14 @@ mod tests {
             "my-app",
             "nixos-unstable",
             &packages,
+            &[],
             false,
             |_| Ok(false),
         )
         .unwrap();
 
-        let _ = generate_envrc(&tmp.path());
+        assert!(generate_envrc(tmp.path()).unwrap());
+        assert!(!generate_envrc(tmp.path()).unwrap());
         assert_eq!(outcome, FlakeOutcome::Created);
 
         let initial = fs::read_to_string(&flake_path).unwrap();
@@ -278,11 +387,13 @@ mod tests {
         fs::write(&flake_path, customized).unwrap();
 
         let next_packages = vec!["go".to_string(), "gopls".to_string(), "uv".to_string()];
+        let extra_user = vec!["ripgrep".to_string(), "fd".to_string()];
         let outcome2 = write_flake(
             &flake_path,
             "my-app",
             "nixos-unstable",
             &next_packages,
+            &extra_user,
             false,
             |_| Ok(false),
         )
@@ -292,7 +403,8 @@ mod tests {
         let updated = fs::read_to_string(&flake_path).unwrap();
         assert!(updated.contains("gopls"));
         assert!(updated.contains("uv"));
-        assert!(updated.contains("ripgrep"));
+        assert_eq!(updated.matches("ripgrep").count(), 1);
+        assert!(updated.contains("fd"));
         assert!(updated.contains("shellHook = \"echo ready\";"));
     }
 
@@ -311,7 +423,26 @@ mod tests {
             "github:NixOS/nixpkgs/nixos-25.05"
         );
 
-        let rendered = render_flake("my-app", "nixpkgs", &["rustup".to_string()]);
+        let rendered = render_flake(
+            "my-app",
+            "nixpkgs",
+            &["rustup".to_string()],
+            &["ripgrep".to_string()],
+        );
         assert!(rendered.contains("nixpkgs.url = \"nixpkgs\";"));
+        assert!(rendered.contains("ripgrep"));
+    }
+
+    #[test]
+    fn ensure_direnv_gitignored_is_idempotent() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join(".gitignore"), "target/").unwrap();
+
+        assert!(ensure_direnv_gitignored(tmp.path()).unwrap());
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(".gitignore")).unwrap(),
+            "target/\n.direnv/\n"
+        );
+        assert!(!ensure_direnv_gitignored(tmp.path()).unwrap());
     }
 }

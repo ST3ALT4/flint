@@ -7,63 +7,170 @@ mod scanner;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use cli::{Cli, Commands, InitArgs};
+use cli::{Cli, Commands, InitArgs, ScanArgs};
 use console::style;
 use generator::{
-    collect_packages, generate_envrc, generate_flake_lock, git_tracked, merge_managed_block,
-    render_flake, write_flake, FlakeOutcome, GitOutcome, LockOutcome,
+    collect_packages, ensure_direnv_gitignored, generate_envrc, generate_flake_lock, git_tracked,
+    merge_managed_block, merge_user_packages, render_flake, write_flake, FlakeOutcome, GitOutcome,
+    LockOutcome,
 };
-use prompt::{prompt_overwrite_existing, prompt_selections};
+use prompt::{auto_select, prompt_overwrite_existing, prompt_selections};
 use registry::print_supported_list;
 use scanner::scan_project;
-use std::env;
 use std::fs;
+use std::path::Path;
 
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
-        Commands::Config => config::configure_interactive().map(|_| ()),
-        Commands::List => {
+        None => run_init(cli.init),
+        Some(Commands::Init(args)) => run_init(args),
+        Some(Commands::Scan(args)) => run_scan(args),
+        Some(Commands::Config) => config::configure_interactive().map(|_| ()),
+        Some(Commands::List) => {
             print_supported_list();
             Ok(())
         }
-        Commands::Init(args) => run_init(args),
     }
 }
 
+fn resolve_target_dir(path: &Path) -> Result<std::path::PathBuf> {
+    if !path.exists() {
+        bail!("Target path does not exist: {}", path.display());
+    }
+    if !path.is_dir() {
+        bail!("Target path is not a directory: {}", path.display());
+    }
+    fs::canonicalize(path)
+        .with_context(|| format!("Failed to resolve target directory {}", path.display()))
+}
+
+fn run_scan(args: ScanArgs) -> Result<()> {
+    let target = resolve_target_dir(&args.path)?;
+    let scan = scan_project(&target)?;
+
+    println!(
+        "{} {} ({} files scanned)",
+        style("Project:").bold().cyan(),
+        scan.root.display(),
+        scan.scanned_files
+    );
+
+    if let Some(git) = &scan.git {
+        println!(
+            "{} repo root at {} (.gitignore: {})",
+            style("Git:").bold().cyan(),
+            git.repo_root.display(),
+            if git.has_gitignore {
+                "present"
+            } else {
+                "missing"
+            }
+        );
+    } else {
+        println!("{} not a git repository", style("Git:").bold().cyan());
+    }
+
+    if scan.languages.is_empty() {
+        println!("\nNo supported languages detected.");
+    } else {
+        println!("\n{}", style("Detected languages:").bold().cyan());
+        for lang in &scan.languages {
+            let manifests = if lang.matched_manifests.is_empty() {
+                "none".to_string()
+            } else {
+                lang.matched_manifests
+                    .iter()
+                    .map(|m| m.rel_path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let extras = if lang.extra_packages.is_empty() {
+                String::new()
+            } else {
+                format!(", extras: [{}]", lang.extra_packages.join(", "))
+            };
+            println!(
+                "  - {} ({} files) -> toolchain: {}, manifests: [{}]{}",
+                lang.spec.display_name,
+                lang.file_count,
+                lang.recommended_toolchain,
+                manifests,
+                extras
+            );
+        }
+    }
+
+    if !scan.dev_tools.is_empty() {
+        println!("\n{}", style("Detected dev tools:").bold().cyan());
+        for tool in &scan.dev_tools {
+            let source = if !tool.matched_manifests.is_empty() {
+                tool.matched_manifests
+                    .iter()
+                    .map(|m| m.rel_path.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            } else {
+                format!("{} files", tool.file_count)
+            };
+            println!(
+                "  - {} -> packages: [{}] ({})",
+                tool.spec.display_name,
+                tool.spec.packages.join(", "),
+                source
+            );
+        }
+    }
+
+    Ok(())
+}
+
 fn run_init(args: InitArgs) -> Result<()> {
-    let cwd = env::current_dir().context("Failed to determine current working directory")?;
-    let project_name = cwd
+    let target = resolve_target_dir(&args.path)?;
+    let project_name = target
         .file_name()
         .and_then(|n| n.to_str())
         .filter(|s| !s.is_empty())
         .unwrap_or("project");
 
-    let cfg = config::load_or_init(true)?;
+    let cfg = config::load_or_init(!args.yes)?;
     let channel = &cfg.nixpkgs_channel;
+    let create_envrc = cfg.create_envrc && !args.no_envrc;
+    let generate_lock = cfg.generate_lock && !args.no_lock;
 
-    let detected = scan_project(&cwd)?;
-    if detected.is_empty() {
-        bail!("No supported languages detected in {}.", cwd.display());
+    let scan = scan_project(&target)?;
+    if scan.languages.is_empty() && scan.dev_tools.is_empty() && args.extra_packages.is_empty() {
+        bail!(
+            "No supported languages or dev tools detected in {}.",
+            target.display()
+        );
     }
 
-    let selections = prompt_selections(&detected)?;
-    if selections.is_empty() {
-        println!("No languages selected. Nothing to write.");
+    let selection = if args.yes {
+        auto_select(&scan, &args.extra_packages)
+    } else {
+        prompt_selections(&scan, &args.extra_packages)?
+    };
+
+    if selection.managed.is_empty() && selection.user_packages.is_empty() {
+        println!("No languages, tools, or packages selected. Nothing to write.");
         return Ok(());
     }
 
-    let packages = collect_packages(&selections);
-    let flake_path = cwd.join("flake.nix");
+    let packages = collect_packages(&selection.managed);
+    let flake_path = target.join("flake.nix");
 
     if args.dry_run {
         let preview = if flake_path.exists() {
             let existing = fs::read_to_string(&flake_path)?;
             merge_managed_block(&existing, &packages)
-                .unwrap_or_else(|| render_flake(project_name, channel, &packages))
+                .map(|merged| merge_user_packages(&merged, &selection.user_packages))
+                .unwrap_or_else(|| {
+                    render_flake(project_name, channel, &packages, &selection.user_packages)
+                })
         } else {
-            render_flake(project_name, channel, &packages)
+            render_flake(project_name, channel, &packages, &selection.user_packages)
         };
         print!("{preview}");
         return Ok(());
@@ -74,6 +181,7 @@ fn run_init(args: InitArgs) -> Result<()> {
         project_name,
         channel,
         &packages,
+        &selection.user_packages,
         args.force,
         prompt_overwrite_existing,
     )?;
@@ -84,53 +192,94 @@ fn run_init(args: InitArgs) -> Result<()> {
         FlakeOutcome::Overwritten => "Overwrote",
     };
 
+    let pkg_summary = if packages.is_empty() {
+        "none".to_string()
+    } else {
+        packages.join(", ")
+    };
     println!(
         "{} {} (channel: {}, packages: {})",
         style(action).green().bold(),
         flake_path.display(),
         channel,
-        packages.join(", ")
+        pkg_summary
     );
+    if !selection.user_packages.is_empty() {
+        println!(
+            "{} userPackages: {}",
+            style("Included").green().bold(),
+            selection.user_packages.join(", ")
+        );
+    }
 
-    match generate_envrc(&cwd) {
-        Ok(_) => {
-            println!(
-                "{} created (with `use flake`)",
-                style(".envrc").green().bold()
-            );
-        }
-        Err(err) => {
-            eprintln!("Failed to generate .envrc: {}", err);
+    if create_envrc {
+        match generate_envrc(&target) {
+            Ok(true) => {
+                println!(
+                    "{} created (with `use flake`)",
+                    style(".envrc").green().bold()
+                );
+            }
+            Ok(false) => {}
+            Err(err) => {
+                eprintln!("Failed to generate .envrc: {err}");
+            }
         }
     }
 
-    match git_tracked(&cwd) {
-        GitOutcome::Tracked => {
-            println!(
-                "{} found, started tracking flake.nix",
-                style(".git").green().bold()
-            );
-        }
-        GitOutcome::GitError(err) => {
-            eprint!("{}: {err}", style("Warning:").yellow().bold());
+    if !args.no_git {
+        if let Some(git) = &scan.git {
+            if create_envrc || target.join(".envrc").exists() {
+                match ensure_direnv_gitignored(&git.repo_root) {
+                    Ok(true) => {
+                        println!(
+                            "{} added .direnv/ to {}",
+                            style(".gitignore").green().bold(),
+                            git.repo_root.join(".gitignore").display()
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        eprintln!(
+                            "{} failed to update .gitignore: {err}",
+                            style("Warning:").yellow().bold()
+                        );
+                    }
+                }
+            }
+
+            match git_tracked(&git.repo_root, &flake_path) {
+                GitOutcome::Tracked => {
+                    println!(
+                        "{} found, started tracking {}",
+                        style(".git").green().bold(),
+                        flake_path.display()
+                    );
+                }
+                GitOutcome::GitError(err) => {
+                    eprintln!("{} {err}", style("Warning:").yellow().bold());
+                }
+            }
         }
     }
 
-    match generate_flake_lock(&cwd) {
-        LockOutcome::Generated => {
-            println!("{} flake.lock", style("Generated").green().bold());
-        }
-        LockOutcome::NixNotFound => {
-            eprintln!(
-                "{} `nix` not found in PATH; skipped generating flake.lock",
-                style("Warning:").yellow().bold()
-            );
-        }
-        LockOutcome::Failed(err) => {
-            eprintln!(
-                "{} failed to generate flake.lock: {err}",
-                style("Warning:").yellow().bold()
-            );
+    if generate_lock {
+        match generate_flake_lock(&target) {
+            LockOutcome::Generated => {
+                println!("{} flake.lock", style("Generated").green().bold());
+            }
+            LockOutcome::NixNotFound => {
+                eprintln!(
+                    "{} `nix` not found in PATH; skipped generating flake.lock",
+                    style("Warning:").yellow().bold()
+                );
+            }
+            LockOutcome::Failed(err) => {
+                eprintln!(
+                    "{} failed to generate flake.lock: {err}",
+                    style("Warning:").yellow().bold()
+                );
+            }
         }
     }
 
