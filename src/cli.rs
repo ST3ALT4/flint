@@ -19,8 +19,8 @@ pub struct Cli {
 pub enum Commands {
     /// Scan the project directory and generate or update flake.nix (default)
     Init(InitArgs),
-    /// Inspect detected languages, manifests, dev tools, and git status without writing files
-    Scan(ScanArgs),
+    /// Preview detected languages, dev tools, and the generated flake.nix without writing files
+    Preview(PreviewArgs),
     /// Interactively configure global defaults in ~/.config/flint/config.toml
     Config,
     /// List all supported languages, toolchains, and dev tools
@@ -28,10 +28,18 @@ pub enum Commands {
 }
 
 #[derive(Debug, Args)]
-pub struct ScanArgs {
-    /// Directory to scan
+pub struct PreviewArgs {
+    /// Directory to preview
     #[arg(default_value = ".")]
     pub path: PathBuf,
+
+    /// Accept all detected defaults without interactive prompts
+    #[arg(short, long)]
+    pub yes: bool,
+
+    /// Add an extra nixpkgs package to userPackages (repeatable)
+    #[arg(long = "pkg", value_name = "PACKAGE")]
+    pub extra_packages: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -43,10 +51,6 @@ pub struct InitArgs {
     /// Accept all detected defaults without interactive prompts
     #[arg(short, long)]
     pub yes: bool,
-
-    /// Print the generated flake.nix to stdout without writing files
-    #[arg(long)]
-    pub dry_run: bool,
 
     /// Overwrite an existing flake.nix even if it has no flint markers
     #[arg(long)]
@@ -63,8 +67,4 @@ pub struct InitArgs {
     /// Skip running `nix flake lock` for this run
     #[arg(long)]
     pub no_lock: bool,
-
-    /// Skip git tracking and .gitignore updates for this run
-    #[arg(long)]
-    pub no_git: bool,
 }

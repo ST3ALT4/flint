@@ -209,3 +209,10 @@ pub fn prompt_overwrite_existing(path: &Path) -> Result<bool> {
         .default(false)
         .interact()?)
 }
+
+pub fn prompt_git_stage() -> Result<bool> {
+    Ok(Confirm::new()
+        .with_prompt("Git repository detected. Stage flake.nix (and add .direnv/ to .gitignore)?")
+        .default(false)
+        .interact()?)
+}

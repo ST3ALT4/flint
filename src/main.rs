@@ -7,14 +7,14 @@ mod scanner;
 
 use anyhow::{bail, Context, Result};
 use clap::Parser;
-use cli::{Cli, Commands, InitArgs, ScanArgs};
+use cli::{Cli, Commands, InitArgs, PreviewArgs};
 use console::style;
 use generator::{
     collect_packages, ensure_direnv_gitignored, generate_envrc, generate_flake_lock, git_tracked,
     merge_managed_block, merge_user_packages, render_flake, write_flake, FlakeOutcome, GitOutcome,
     LockOutcome,
 };
-use prompt::{auto_select, prompt_overwrite_existing, prompt_selections};
+use prompt::{auto_select, prompt_git_stage, prompt_overwrite_existing, prompt_selections};
 use registry::print_supported_list;
 use scanner::scan_project;
 use std::fs;
@@ -26,7 +26,7 @@ fn main() -> Result<()> {
     match cli.command {
         None => run_init(cli.init),
         Some(Commands::Init(args)) => run_init(args),
-        Some(Commands::Scan(args)) => run_scan(args),
+        Some(Commands::Preview(args)) => run_preview(args),
         Some(Commands::Config) => config::configure_interactive().map(|_| ()),
         Some(Commands::List) => {
             print_supported_list();
@@ -46,8 +46,16 @@ fn resolve_target_dir(path: &Path) -> Result<std::path::PathBuf> {
         .with_context(|| format!("Failed to resolve target directory {}", path.display()))
 }
 
-fn run_scan(args: ScanArgs) -> Result<()> {
+fn run_preview(args: PreviewArgs) -> Result<()> {
     let target = resolve_target_dir(&args.path)?;
+    let project_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("project");
+
+    let cfg = config::load_or_init(false)?;
+    let channel = &cfg.nixpkgs_channel;
     let scan = scan_project(&target)?;
 
     println!(
@@ -123,6 +131,36 @@ fn run_scan(args: ScanArgs) -> Result<()> {
         }
     }
 
+    if scan.languages.is_empty() && scan.dev_tools.is_empty() && args.extra_packages.is_empty() {
+        return Ok(());
+    }
+
+    let selection = if args.yes {
+        auto_select(&scan, &args.extra_packages)
+    } else {
+        prompt_selections(&scan, &args.extra_packages)?
+    };
+
+    if selection.managed.is_empty() && selection.user_packages.is_empty() {
+        println!("\nNo languages, tools, or packages selected.");
+        return Ok(());
+    }
+
+    let packages = collect_packages(&selection.managed);
+    let flake_path = target.join("flake.nix");
+    let preview = if flake_path.exists() {
+        let existing = fs::read_to_string(&flake_path)?;
+        merge_managed_block(&existing, &packages)
+            .map(|merged| merge_user_packages(&merged, &selection.user_packages))
+            .unwrap_or_else(|| {
+                render_flake(project_name, channel, &packages, &selection.user_packages)
+            })
+    } else {
+        render_flake(project_name, channel, &packages, &selection.user_packages)
+    };
+
+    println!("\n{}", style("flake.nix preview:").bold().cyan());
+    print!("{preview}");
     Ok(())
 }
 
@@ -160,21 +198,6 @@ fn run_init(args: InitArgs) -> Result<()> {
 
     let packages = collect_packages(&selection.managed);
     let flake_path = target.join("flake.nix");
-
-    if args.dry_run {
-        let preview = if flake_path.exists() {
-            let existing = fs::read_to_string(&flake_path)?;
-            merge_managed_block(&existing, &packages)
-                .map(|merged| merge_user_packages(&merged, &selection.user_packages))
-                .unwrap_or_else(|| {
-                    render_flake(project_name, channel, &packages, &selection.user_packages)
-                })
-        } else {
-            render_flake(project_name, channel, &packages, &selection.user_packages)
-        };
-        print!("{preview}");
-        return Ok(());
-    }
 
     let outcome = write_flake(
         &flake_path,
@@ -227,37 +250,39 @@ fn run_init(args: InitArgs) -> Result<()> {
         }
     }
 
-    if !args.no_git {
+    if !args.yes {
         if let Some(git) = &scan.git {
-            if create_envrc || target.join(".envrc").exists() {
-                match ensure_direnv_gitignored(&git.repo_root) {
-                    Ok(true) => {
-                        println!(
-                            "{} added .direnv/ to {}",
-                            style(".gitignore").green().bold(),
-                            git.repo_root.join(".gitignore").display()
-                        );
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        eprintln!(
-                            "{} failed to update .gitignore: {err}",
-                            style("Warning:").yellow().bold()
-                        );
+            if prompt_git_stage()? {
+                if create_envrc || target.join(".envrc").exists() {
+                    match ensure_direnv_gitignored(&git.repo_root) {
+                        Ok(true) => {
+                            println!(
+                                "{} added .direnv/ to {}",
+                                style(".gitignore").green().bold(),
+                                git.repo_root.join(".gitignore").display()
+                            );
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            eprintln!(
+                                "{} failed to update .gitignore: {err}",
+                                style("Warning:").yellow().bold()
+                            );
+                        }
                     }
                 }
-            }
 
-            match git_tracked(&git.repo_root, &flake_path) {
-                GitOutcome::Tracked => {
-                    println!(
-                        "{} found, started tracking {}",
-                        style(".git").green().bold(),
-                        flake_path.display()
-                    );
-                }
-                GitOutcome::GitError(err) => {
-                    eprintln!("{} {err}", style("Warning:").yellow().bold());
+                match git_tracked(&git.repo_root, &flake_path) {
+                    GitOutcome::Tracked => {
+                        println!(
+                            "{} found, started tracking {}",
+                            style(".git").green().bold(),
+                            flake_path.display()
+                        );
+                    }
+                    GitOutcome::GitError(err) => {
+                        eprintln!("{} {err}", style("Warning:").yellow().bold());
+                    }
                 }
             }
         }
