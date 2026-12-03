@@ -85,25 +85,46 @@ pub fn save_to(path: &Path, cfg: &Config) -> Result<()> {
     Ok(())
 }
 
-/// Loads global config if present; on first interactive run, prompts the user
-/// to pick their preferred defaults and persists them for future runs.
-pub fn load_or_init(interactive: bool) -> Result<Config> {
+/// Loads global config if present; when `interactive` is true, prompts whether
+/// to use the found/default config or override `nixpkgs` and `flake-utils` for this run.
+pub fn resolve_run_config(interactive: bool) -> Result<Config> {
     let path = config_path()?;
-    if let Some(cfg) = load_from(&path)? {
+    let cfg = if let Some(existing) = load_from(&path)? {
+        existing
+    } else if !interactive {
+        return Ok(Config::default());
+    } else {
+        println!(
+            "No global config found at {}. Let's set your defaults for future runs.",
+            path.display()
+        );
+        let created = prompt_config(&Config::default())?;
+        save_to(&path, &created)?;
+        println!("Saved global config to {}\n", path.display());
+        return Ok(created);
+    };
+
+    if !interactive {
         return Ok(cfg);
     }
-    if !interactive {
-        return Ok(Config::default());
-    }
 
-    println!(
-        "No global config found at {}. Let's set your defaults for future runs.",
-        path.display()
-    );
-    let cfg = prompt_config(&Config::default())?;
-    save_to(&path, &cfg)?;
-    println!("Saved global config to {}\n", path.display());
-    Ok(cfg)
+    let use_default = Confirm::new()
+        .with_prompt(format!(
+            "Default config found (nixpkgs: {}). Use it?",
+            cfg.nixpkgs_channel
+        ))
+        .default(true)
+        .interact()?;
+
+    if use_default {
+        Ok(cfg)
+    } else {
+        let nixpkgs_channel = prompt_nixpkgs_source(&cfg.nixpkgs_channel)?;
+        Ok(Config {
+            nixpkgs_channel,
+            ..cfg
+        })
+    }
 }
 
 /// Interactive `flint config` flow.
@@ -116,13 +137,13 @@ pub fn configure_interactive() -> Result<Config> {
     Ok(cfg)
 }
 
-fn prompt_config(current: &Config) -> Result<Config> {
+fn prompt_nixpkgs_source(current: &str) -> Result<String> {
     let labels: Vec<&str> = CHANNEL_PRESETS.iter().map(|(_, label)| *label).collect();
     let default_idx = CHANNEL_PRESETS
         .iter()
-        .position(|(value, _)| !value.is_empty() && *value == current.nixpkgs_channel)
+        .position(|(value, _)| !value.is_empty() && *value == current)
         .unwrap_or_else(|| {
-            if current.nixpkgs_channel == "system" {
+            if current == "system" {
                 0
             } else {
                 CHANNEL_PRESETS.len() - 1
@@ -130,21 +151,25 @@ fn prompt_config(current: &Config) -> Result<Config> {
         });
 
     let selection = Select::new()
-        .with_prompt("Default nixpkgs source")
+        .with_prompt("nixpkgs source")
         .items(&labels)
         .default(default_idx)
         .interact()?;
 
-    let nixpkgs_channel = if selection == CHANNEL_PRESETS.len() - 1 {
-        Input::<String>::new()
+    if selection == CHANNEL_PRESETS.len() - 1 {
+        Ok(Input::<String>::new()
             .with_prompt("Enter custom nixpkgs branch, channel, or flake URL")
-            .default(current.nixpkgs_channel.clone())
+            .default(current.to_string())
             .interact_text()?
             .trim()
-            .to_string()
+            .to_string())
     } else {
-        CHANNEL_PRESETS[selection].0.to_string()
-    };
+        Ok(CHANNEL_PRESETS[selection].0.to_string())
+    }
+}
+
+fn prompt_config(current: &Config) -> Result<Config> {
+    let nixpkgs_channel = prompt_nixpkgs_source(&current.nixpkgs_channel)?;
 
     let create_envrc = Confirm::new()
         .with_prompt("Create .envrc (with `use flake`) by default when missing?")

@@ -54,7 +54,7 @@ fn run_preview(args: PreviewArgs) -> Result<()> {
         .filter(|s| !s.is_empty())
         .unwrap_or("project");
 
-    let cfg = config::load_or_init(false)?;
+    let cfg = config::resolve_run_config(!args.defaults)?;
     let channel = &cfg.nixpkgs_channel;
     let scan = scan_project(&target)?;
 
@@ -135,7 +135,7 @@ fn run_preview(args: PreviewArgs) -> Result<()> {
         return Ok(());
     }
 
-    let selection = if args.yes {
+    let selection = if args.defaults {
         auto_select(&scan, &args.extra_packages)
     } else {
         prompt_selections(&scan, &args.extra_packages)?
@@ -172,7 +172,7 @@ fn run_init(args: InitArgs) -> Result<()> {
         .filter(|s| !s.is_empty())
         .unwrap_or("project");
 
-    let cfg = config::load_or_init(!args.yes)?;
+    let cfg = config::resolve_run_config(!args.defaults)?;
     let channel = &cfg.nixpkgs_channel;
     let create_envrc = cfg.create_envrc && !args.no_envrc;
     let generate_lock = cfg.generate_lock && !args.no_lock;
@@ -185,7 +185,7 @@ fn run_init(args: InitArgs) -> Result<()> {
         );
     }
 
-    let selection = if args.yes {
+    let selection = if args.defaults {
         auto_select(&scan, &args.extra_packages)
     } else {
         prompt_selections(&scan, &args.extra_packages)?
@@ -250,7 +250,7 @@ fn run_init(args: InitArgs) -> Result<()> {
         }
     }
 
-    if !args.yes {
+    if !args.defaults {
         if let Some(git) = &scan.git {
             if prompt_git_stage()? {
                 if create_envrc || target.join(".envrc").exists() {

@@ -28,7 +28,7 @@ fn flint_init_help_lists_expected_flags() {
         .unwrap();
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("--yes"));
+    assert!(stdout.contains("--defaults"));
     assert!(stdout.contains("--force"));
     assert!(stdout.contains("--pkg"));
     assert!(stdout.contains("--no-envrc"));
@@ -59,7 +59,7 @@ fn flint_preview_shows_detected_summary_and_rendered_flake() {
     let output = Command::new(bin())
         .arg("preview")
         .arg(tmp.path())
-        .args(["--yes", "--pkg", "ripgrep"])
+        .args(["--defaults", "--pkg", "ripgrep"])
         .env("XDG_CONFIG_HOME", cfg_home.path())
         .output()
         .unwrap();
@@ -99,7 +99,7 @@ fn flint_default_init_yes_writes_flake_envrc_without_git_staging_and_preserves_u
 
     let first = Command::new(bin())
         .arg(tmp.path())
-        .args(["--yes", "--no-lock", "--pkg", "ripgrep"])
+        .args(["--defaults", "--no-lock", "--pkg", "ripgrep"])
         .env("XDG_CONFIG_HOME", cfg_home.path())
         .output()
         .unwrap();
@@ -117,7 +117,7 @@ fn flint_default_init_yes_writes_flake_envrc_without_git_staging_and_preserves_u
         fs::read_to_string(tmp.path().join(".envrc")).unwrap(),
         "use flake\n"
     );
-    // Git staging is off by default in --yes mode
+    // Git staging is off by default in --defaults mode
     assert!(!tmp.path().join(".gitignore").exists());
 
     let git_status = Command::new("git")
@@ -132,13 +132,26 @@ fn flint_default_init_yes_writes_flake_envrc_without_git_staging_and_preserves_u
     let second = Command::new(bin())
         .arg("init")
         .arg(tmp.path())
-        .args(["--yes", "--no-lock", "--pkg", "fd"])
+        .args([
+            "--defaults",
+            "--no-lock",
+            "--pkg",
+            "fd",
+            "--pkg",
+            "pkgs.llvmPackages.mlir",
+            "--pkg",
+            "llvmPackages.libllvm",
+        ])
         .env("XDG_CONFIG_HOME", cfg_home.path())
         .output()
         .unwrap();
     assert!(second.status.success());
 
     let flake2 = fs::read_to_string(tmp.path().join("flake.nix")).unwrap();
-    assert!(flake2.contains("ripgrep"));
-    assert!(flake2.contains("fd"));
+    assert!(flake2.contains("pkgs.ripgrep"));
+    assert!(flake2.contains("pkgs.fd"));
+    assert!(flake2.contains("pkgs.llvmPackages.mlir"));
+    assert!(flake2.contains("pkgs.llvmPackages.libllvm"));
+    assert!(!flake2.contains("pkgs.pkgs."));
+    assert!(!flake2.contains("with pkgs;"));
 }

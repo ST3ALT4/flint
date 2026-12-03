@@ -52,12 +52,20 @@ pub fn collect_packages(selections: &[Selection]) -> Vec<String> {
     set.into_iter().collect()
 }
 
+fn format_pkg_ref(pkg: &str) -> String {
+    if pkg.starts_with("pkgs.") || pkg.starts_with("inputs.") || pkg.starts_with('(') {
+        pkg.to_string()
+    } else {
+        format!("pkgs.{pkg}")
+    }
+}
+
 fn format_managed_block(indent: &str, packages: &[String]) -> String {
     let mut lines = Vec::new();
     lines.push(format!("{indent}{MANAGED_START}"));
-    lines.push(format!("{indent}managedPackages = with pkgs; ["));
+    lines.push(format!("{indent}managedPackages = ["));
     for pkg in packages {
-        lines.push(format!("{indent}  {pkg}"));
+        lines.push(format!("{indent}  {}", format_pkg_ref(pkg)));
     }
     lines.push(format!("{indent}];"));
     lines.push(format!("{indent}{MANAGED_END}"));
@@ -66,23 +74,23 @@ fn format_managed_block(indent: &str, packages: &[String]) -> String {
 
 fn format_user_packages_block(indent: &str, user_packages: &[String]) -> String {
     let mut lines = Vec::new();
-    lines.push(format!("{indent}userPackages = with pkgs; ["));
+    lines.push(format!("{indent}userPackages = ["));
     for pkg in user_packages {
-        lines.push(format!("{indent}  {pkg}"));
+        lines.push(format!("{indent}  {}", format_pkg_ref(pkg)));
     }
     lines.push(format!("{indent}];"));
     lines.join("\n")
 }
 
-/// Renders a fresh, minimal flake.nix using nixpkgs + flake-utils.
+/// Renders a fresh, minimal flake.nix using native `nixpkgs.lib.genAttrs`.
 pub fn render_flake(
     project_name: &str,
     channel: &str,
     packages: &[String],
     user_packages: &[String],
 ) -> String {
-    let managed_block = format_managed_block("        ", packages);
-    let user_block = format_user_packages_block("        ", user_packages);
+    let managed_block = format_managed_block("          ", packages);
+    let user_block = format_user_packages_block("          ", user_packages);
     let escaped_name = project_name.replace('\\', "\\\\").replace('"', "\\\"");
     let nixpkgs_input_url = nixpkgs_url(channel);
     format!(
@@ -91,24 +99,34 @@ pub fn render_flake(
 
   inputs = {{
     nixpkgs.url = "{nixpkgs_input_url}";
-    flake-utils.url = "github:numtide/flake-utils";
   }};
 
-  outputs = {{ self, nixpkgs, flake-utils }}:
-    flake-utils.lib.eachDefaultSystem (system:
-      let
-        pkgs = nixpkgs.legacyPackages.${{system}};
+  outputs = {{ self, nixpkgs }}:
+    let
+      supportedSystems = [
+        "x86_64-linux"
+        "aarch64-linux"
+        "x86_64-darwin"
+        "aarch64-darwin"
+      ];
+      forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
+    in
+    {{
+      devShells = forAllSystems (system:
+        let
+          pkgs = nixpkgs.legacyPackages.${{system}};
 
 {managed_block}
 
-        # Add your own packages here; flint will preserve this list on re-runs.
+          # Add your own packages here; flint will preserve this list on re-runs.
 {user_block}
-      in
-      {{
-        devShells.default = pkgs.mkShell {{
-          packages = managedPackages ++ userPackages;
-        }};
-      }});
+        in
+        {{
+          default = pkgs.mkShell {{
+            packages = managedPackages ++ userPackages;
+          }};
+        }});
+    }};
 }}
 "#
     )
@@ -145,16 +163,23 @@ pub fn merge_managed_block(existing: &str, packages: &[String]) -> Option<String
     Some(updated)
 }
 
-/// Appends new packages to an existing `userPackages = with pkgs; [ ... ];` list
-/// without duplicating or removing entries already present.
+/// Appends new packages to an existing `userPackages = [ ... ];` (or legacy
+/// `userPackages = with pkgs; [ ... ];`) list without duplicating or removing
+/// entries already present.
 pub fn merge_user_packages(existing: &str, extra_packages: &[String]) -> String {
     if extra_packages.is_empty() {
         return existing.to_string();
     }
 
-    let Some(header_idx) = existing.find("userPackages = with pkgs; [") else {
-        return existing.to_string();
-    };
+    let (header_idx, header_len, use_pkgs_prefix) =
+        if let Some(idx) = existing.find("userPackages = [") {
+            (idx, "userPackages = [".len(), true)
+        } else if let Some(idx) = existing.find("userPackages = with pkgs; [") {
+            (idx, "userPackages = with pkgs; [".len(), false)
+        } else {
+            return existing.to_string();
+        };
+
     let line_start = existing[..header_idx]
         .rfind('\n')
         .map(|i| i + 1)
@@ -164,7 +189,7 @@ pub fn merge_user_packages(existing: &str, extra_packages: &[String]) -> String 
         return existing.to_string();
     }
 
-    let open_bracket_idx = header_idx + "userPackages = with pkgs; [".len();
+    let open_bracket_idx = header_idx + header_len;
     let Some(rel_close) = existing[open_bracket_idx..].find("];") else {
         return existing.to_string();
     };
@@ -172,9 +197,24 @@ pub fn merge_user_packages(existing: &str, extra_packages: &[String]) -> String 
     let body = &existing[open_bracket_idx..close_idx];
 
     let existing_tokens: Vec<&str> = body.split_whitespace().collect();
-    let to_add: Vec<&String> = extra_packages
+    let to_add: Vec<String> = extra_packages
         .iter()
-        .filter(|pkg| !existing_tokens.contains(&pkg.as_str()))
+        .filter_map(|pkg| {
+            if use_pkgs_prefix {
+                let formatted = format_pkg_ref(pkg);
+                if existing_tokens.contains(&pkg.as_str())
+                    || existing_tokens.contains(&formatted.as_str())
+                {
+                    None
+                } else {
+                    Some(formatted)
+                }
+            } else if existing_tokens.contains(&pkg.as_str()) {
+                None
+            } else {
+                Some(pkg.clone())
+            }
+        })
         .collect();
     if to_add.is_empty() {
         return existing.to_string();
@@ -369,7 +409,7 @@ mod tests {
 
         let initial = fs::read_to_string(&flake_path).unwrap();
         assert!(initial.contains("description = \"my-app dev environment\";"));
-        assert!(initial.contains("flake-utils.url = \"github:numtide/flake-utils\";"));
+        assert!(initial.contains("nixpkgs.lib.genAttrs"));
         assert_eq!(
             fs::read_to_string(tmp.path().join(".envrc")).unwrap(),
             "use flake\n"
@@ -377,12 +417,12 @@ mod tests {
 
         let customized = initial
             .replace(
-                "userPackages = with pkgs; [\n        ];",
-                "userPackages = with pkgs; [\n          ripgrep\n        ];",
+                "userPackages = [\n          ];",
+                "userPackages = [\n            pkgs.ripgrep\n          ];",
             )
             .replace(
                 "packages = managedPackages ++ userPackages;",
-                "packages = managedPackages ++ userPackages;\n          shellHook = \"echo ready\";",
+                "packages = managedPackages ++ userPackages;\n            shellHook = \"echo ready\";",
             );
         fs::write(&flake_path, customized).unwrap();
 
@@ -401,11 +441,45 @@ mod tests {
         assert_eq!(outcome2, FlakeOutcome::UpdatedMarkers);
 
         let updated = fs::read_to_string(&flake_path).unwrap();
-        assert!(updated.contains("gopls"));
-        assert!(updated.contains("uv"));
+        assert!(updated.contains("pkgs.gopls"));
+        assert!(updated.contains("pkgs.uv"));
         assert_eq!(updated.matches("ripgrep").count(), 1);
-        assert!(updated.contains("fd"));
+        assert!(updated.contains("pkgs.fd"));
         assert!(updated.contains("shellHook = \"echo ready\";"));
+    }
+
+    #[test]
+    fn formats_pkg_refs_and_nested_attributes() {
+        assert_eq!(format_pkg_ref("clang"), "pkgs.clang");
+        assert_eq!(
+            format_pkg_ref("llvmPackages.mlir"),
+            "pkgs.llvmPackages.mlir"
+        );
+        assert_eq!(
+            format_pkg_ref("pkgs.llvmPackages.libllvm"),
+            "pkgs.llvmPackages.libllvm"
+        );
+        assert_eq!(
+            format_pkg_ref("inputs.fenix.packages.${system}.stable.toolchain"),
+            "inputs.fenix.packages.${system}.stable.toolchain"
+        );
+        assert_eq!(
+            format_pkg_ref("(python3.withPackages (p: [ p.numpy ]))"),
+            "(python3.withPackages (p: [ p.numpy ]))"
+        );
+
+        let rendered = render_flake(
+            "mlir-app",
+            "nixos-unstable",
+            &["clang".to_string()],
+            &[
+                "llvmPackages.mlir".to_string(),
+                "pkgs.llvmPackages.libllvm".to_string(),
+            ],
+        );
+        assert!(rendered.contains("managedPackages = [\n            pkgs.clang\n          ];"));
+        assert!(rendered.contains("userPackages = [\n            pkgs.llvmPackages.mlir\n            pkgs.llvmPackages.libllvm\n          ];"));
+        assert!(!rendered.contains("with pkgs;"));
     }
 
     #[test]
@@ -430,6 +504,7 @@ mod tests {
             &["ripgrep".to_string()],
         );
         assert!(rendered.contains("nixpkgs.url = \"nixpkgs\";"));
+        assert!(rendered.contains("forAllSystems = nixpkgs.lib.genAttrs supportedSystems;"));
         assert!(rendered.contains("ripgrep"));
     }
 

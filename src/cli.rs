@@ -34,8 +34,8 @@ pub struct PreviewArgs {
     pub path: PathBuf,
 
     /// Accept all detected defaults without interactive prompts
-    #[arg(short, long)]
-    pub yes: bool,
+    #[arg(long)]
+    pub defaults: bool,
 
     /// Add an extra nixpkgs package to userPackages (repeatable)
     #[arg(long = "pkg", value_name = "PACKAGE")]
@@ -49,8 +49,8 @@ pub struct InitArgs {
     pub path: PathBuf,
 
     /// Accept all detected defaults without interactive prompts
-    #[arg(short, long)]
-    pub yes: bool,
+    #[arg(long)]
+    pub defaults: bool,
 
     /// Overwrite an existing flake.nix even if it has no flint markers
     #[arg(long)]
