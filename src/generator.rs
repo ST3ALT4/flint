@@ -1,6 +1,6 @@
 use crate::prompt::Selection;
 use anyhow::{bail, Context, Result};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
@@ -12,7 +12,12 @@ pub const MANAGED_END: &str = "# flint:managed-end";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlakeOutcome {
     Created,
-    UpdatedMarkers,
+    /// Managed block was replaced in place. `env_skipped` is true when the
+    /// selection had env vars but the existing flake predates `managedEnv`
+    /// (nothing references it), so they were left out.
+    UpdatedMarkers {
+        env_skipped: bool,
+    },
     Overwritten,
 }
 
@@ -52,6 +57,19 @@ pub fn collect_packages(selections: &[Selection]) -> Vec<String> {
     set.into_iter().collect()
 }
 
+/// Collects devShell env vars from all selections, sorted by name.
+/// When two selections set the same variable, the first one wins.
+pub fn collect_env(selections: &[Selection]) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for sel in selections {
+        for &(name, value) in &sel.env {
+            env.entry(name.to_string())
+                .or_insert_with(|| value.to_string());
+        }
+    }
+    env
+}
+
 fn format_pkg_ref(pkg: &str) -> String {
     if pkg.starts_with("pkgs.") || pkg.starts_with("inputs.") || pkg.starts_with('(') {
         pkg.to_string()
@@ -60,39 +78,121 @@ fn format_pkg_ref(pkg: &str) -> String {
     }
 }
 
-fn format_managed_block(indent: &str, packages: &[String]) -> String {
-    let mut lines = Vec::new();
-    lines.push(format!("{indent}{MANAGED_START}"));
-    lines.push(format!("{indent}managedPackages = ["));
-    for pkg in packages {
-        lines.push(format!("{indent}  {}", format_pkg_ref(pkg)));
+/// Renders `name = [ ... ];` following nixfmt (RFC 166) layout:
+/// empty lists as `[ ]`, single items inline, otherwise one item per line.
+fn format_nix_list(indent: &str, name: &str, items: &[String]) -> String {
+    match items {
+        [] => format!("{indent}{name} = [ ];"),
+        [only] => format!("{indent}{name} = [ {only} ];"),
+        _ => {
+            let mut lines = vec![format!("{indent}{name} = [")];
+            for item in items {
+                lines.push(format!("{indent}  {item}"));
+            }
+            lines.push(format!("{indent}];"));
+            lines.join("\n")
+        }
     }
-    lines.push(format!("{indent}];"));
+}
+
+/// Renders `name = { ... };` following nixfmt layout (non-empty sets are expanded).
+fn format_nix_attrs(indent: &str, name: &str, attrs: &BTreeMap<String, String>) -> String {
+    if attrs.is_empty() {
+        return format!("{indent}{name} = {{ }};");
+    }
+    let mut lines = vec![format!("{indent}{name} = {{")];
+    for (key, value) in attrs {
+        lines.push(format!("{indent}  {key} = {value};"));
+    }
+    lines.push(format!("{indent}}};"));
+    lines.join("\n")
+}
+
+fn format_managed_block(
+    indent: &str,
+    packages: &[String],
+    env: Option<&BTreeMap<String, String>>,
+) -> String {
+    let refs: Vec<String> = packages.iter().map(|p| format_pkg_ref(p)).collect();
+    let mut lines = vec![
+        format!("{indent}{MANAGED_START}"),
+        format_nix_list(indent, "managedPackages", &refs),
+    ];
+    if let Some(env) = env {
+        lines.push(format_nix_attrs(indent, "managedEnv", env));
+    }
     lines.push(format!("{indent}{MANAGED_END}"));
     lines.join("\n")
 }
 
 fn format_user_packages_block(indent: &str, user_packages: &[String]) -> String {
-    let mut lines = Vec::new();
-    lines.push(format!("{indent}userPackages = ["));
-    for pkg in user_packages {
-        lines.push(format!("{indent}  {}", format_pkg_ref(pkg)));
-    }
-    lines.push(format!("{indent}];"));
-    lines.join("\n")
+    let refs: Vec<String> = user_packages.iter().map(|p| format_pkg_ref(p)).collect();
+    format_nix_list(indent, "userPackages", &refs)
 }
 
-/// Renders a fresh, minimal flake.nix using native `nixpkgs.lib.genAttrs`.
+/// Splits the body of a Nix list into its top-level items, keeping
+/// parenthesized/bracketed expressions and strings intact.
+fn split_nix_items(body: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut prev = '\0';
+    for c in body.chars() {
+        if in_string {
+            current.push(c);
+            if c == '"' && prev != '\\' {
+                in_string = false;
+            }
+        } else {
+            match c {
+                '"' => {
+                    in_string = true;
+                    current.push(c);
+                }
+                '(' | '[' | '{' => {
+                    depth += 1;
+                    current.push(c);
+                }
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    current.push(c);
+                }
+                c if c.is_whitespace() && depth <= 0 => {
+                    if !current.is_empty() {
+                        items.push(std::mem::take(&mut current));
+                    }
+                }
+                _ => current.push(c),
+            }
+        }
+        prev = c;
+    }
+    if !current.is_empty() {
+        items.push(current);
+    }
+    items
+}
+
+fn escape_nix_string(raw: &str) -> String {
+    raw.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace("${", "\\${")
+}
+
+/// Renders a fresh, nixfmt-formatted flake.nix using native `nixpkgs.lib.genAttrs`,
+/// exposing `devShells.default` (with `env`) and `formatter` (`nix fmt`).
 pub fn render_flake(
     project_name: &str,
     channel: &str,
     packages: &[String],
+    env: &BTreeMap<String, String>,
     user_packages: &[String],
 ) -> String {
-    let managed_block = format_managed_block("          ", packages);
+    let managed_block = format_managed_block("          ", packages, Some(env));
     let user_block = format_user_packages_block("          ", user_packages);
-    let escaped_name = project_name.replace('\\', "\\\\").replace('"', "\\\"");
-    let nixpkgs_input_url = nixpkgs_url(channel);
+    let escaped_name = escape_nix_string(project_name);
+    let nixpkgs_input_url = escape_nix_string(&nixpkgs_url(channel));
     format!(
         r#"{{
   description = "{escaped_name} dev environment";
@@ -101,7 +201,8 @@ pub fn render_flake(
     nixpkgs.url = "{nixpkgs_input_url}";
   }};
 
-  outputs = {{ self, nixpkgs }}:
+  outputs =
+    {{ nixpkgs, ... }}:
     let
       supportedSystems = [
         "x86_64-linux"
@@ -112,7 +213,10 @@ pub fn render_flake(
       forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
     in
     {{
-      devShells = forAllSystems (system:
+      formatter = forAllSystems (system: nixpkgs.legacyPackages.${{system}}.nixfmt);
+
+      devShells = forAllSystems (
+        system:
         let
           pkgs = nixpkgs.legacyPackages.${{system}};
 
@@ -124,8 +228,10 @@ pub fn render_flake(
         {{
           default = pkgs.mkShell {{
             packages = managedPackages ++ userPackages;
+            env = managedEnv;
           }};
-        }});
+        }}
+      );
     }};
 }}
 "#
@@ -134,7 +240,15 @@ pub fn render_flake(
 
 /// Replaces only the `# flint:managed-start` ... `# flint:managed-end`
 /// block in an existing `flake.nix`, preserving `userPackages` and custom edits.
-pub fn merge_managed_block(existing: &str, packages: &[String]) -> Option<String> {
+///
+/// `managedEnv` is only emitted when the rest of the flake references it (i.e.
+/// the flake was generated by a flint version that wires `env = managedEnv;`).
+/// Returns the merged flake and whether non-empty env vars had to be skipped.
+pub fn merge_managed_block(
+    existing: &str,
+    packages: &[String],
+    env: &BTreeMap<String, String>,
+) -> Option<(String, bool)> {
     let start_idx = existing.find(MANAGED_START)?;
     let end_idx = existing.find(MANAGED_END)?;
     if end_idx <= start_idx {
@@ -155,12 +269,16 @@ pub fn merge_managed_block(existing: &str, packages: &[String]) -> Option<String
         .map(|offset| end_idx + offset)
         .unwrap_or(existing.len());
 
-    let replacement = format_managed_block(indent, packages);
+    let uses_env = existing[..line_start].contains("managedEnv")
+        || existing[block_end..].contains("managedEnv");
+    let env_skipped = !uses_env && !env.is_empty();
+
+    let replacement = format_managed_block(indent, packages, uses_env.then_some(env));
     let mut updated = String::with_capacity(existing.len() + replacement.len());
     updated.push_str(&existing[..line_start]);
     updated.push_str(&replacement);
     updated.push_str(&existing[block_end..]);
-    Some(updated)
+    Some((updated, env_skipped))
 }
 
 /// Appends new packages to an existing `userPackages = [ ... ];` (or legacy
@@ -196,7 +314,8 @@ pub fn merge_user_packages(existing: &str, extra_packages: &[String]) -> String 
     let close_idx = open_bracket_idx + rel_close;
     let body = &existing[open_bracket_idx..close_idx];
 
-    let existing_tokens: Vec<&str> = body.split_whitespace().collect();
+    let existing_items = split_nix_items(body);
+    let existing_tokens: Vec<&str> = existing_items.iter().map(String::as_str).collect();
     let to_add: Vec<String> = extra_packages
         .iter()
         .filter_map(|pkg| {
@@ -220,6 +339,19 @@ pub fn merge_user_packages(existing: &str, extra_packages: &[String]) -> String 
         return existing.to_string();
     }
 
+    // Inline lists (`[ ]`, `[ pkgs.x ]`) are re-rendered in nixfmt layout.
+    if use_pkgs_prefix && !body.contains('\n') {
+        let mut items = existing_items;
+        items.extend(to_add);
+        let rendered = format_nix_list(indent, "userPackages", &items);
+        let after_close = close_idx + "];".len();
+        let mut updated = String::with_capacity(existing.len() + rendered.len());
+        updated.push_str(&existing[..line_start]);
+        updated.push_str(&rendered);
+        updated.push_str(&existing[after_close..]);
+        return updated;
+    }
+
     let mut new_body = String::from(body);
     if !new_body.ends_with('\n') {
         new_body.push('\n');
@@ -241,12 +373,51 @@ pub fn merge_user_packages(existing: &str, extra_packages: &[String]) -> String 
     updated
 }
 
-/// Writes or updates `flake.nix`.
+/// Returns the entries of an existing `userPackages = [ ... ];` (or legacy
+/// `userPackages = with pkgs; [ ... ];`) list as `pkgs.*` references,
+/// ignoring comments.
+pub fn extract_user_packages(existing: &str) -> Vec<String> {
+    let Some(header_idx) = existing.find("userPackages =") else {
+        return Vec::new();
+    };
+    let after_header = &existing[header_idx..];
+    let Some(open_rel) = after_header.find('[') else {
+        return Vec::new();
+    };
+    // Only accept `[` directly after `=` or `with pkgs;`.
+    let between = after_header["userPackages =".len()..open_rel].trim();
+    if !(between.is_empty() || between == "with pkgs;") {
+        return Vec::new();
+    }
+    let body_start = header_idx + open_rel + 1;
+    let Some(close_rel) = existing[body_start..].find("];") else {
+        return Vec::new();
+    };
+    let body: String = existing[body_start..body_start + close_rel]
+        .lines()
+        .map(|line| line.split('#').next().unwrap_or(""))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    let mut out = Vec::new();
+    for item in split_nix_items(&body) {
+        let formatted = format_pkg_ref(&item);
+        if !out.contains(&formatted) {
+            out.push(formatted);
+        }
+    }
+    out
+}
+
+/// Writes or updates `flake.nix`. With `force_overwrite`, the flake is always
+/// regenerated (even when flint markers exist), carrying over `userPackages`.
+#[allow(clippy::too_many_arguments)]
 pub fn write_flake(
     flake_path: &Path,
     project_name: &str,
     channel: &str,
     packages: &[String],
+    env: &BTreeMap<String, String>,
     user_packages: &[String],
     force_overwrite: bool,
     confirm_overwrite: impl FnOnce(&Path) -> Result<bool>,
@@ -254,14 +425,27 @@ pub fn write_flake(
     let (content, flake_mode) = if flake_path.exists() {
         let existing = fs::read_to_string(flake_path)
             .with_context(|| format!("Failed to read existing {}", flake_path.display()))?;
-        if let Some(merged) = merge_managed_block(&existing, packages) {
+        let merged = if force_overwrite {
+            None
+        } else {
+            merge_managed_block(&existing, packages, env)
+        };
+        if let Some((merged, env_skipped)) = merged {
             (
                 merge_user_packages(&merged, user_packages),
-                FlakeOutcome::UpdatedMarkers,
+                FlakeOutcome::UpdatedMarkers { env_skipped },
             )
         } else if force_overwrite || confirm_overwrite(flake_path)? {
+            // Regenerate from scratch, but keep any hand-added userPackages.
+            let mut carried = extract_user_packages(&existing);
+            for pkg in user_packages {
+                let formatted = format_pkg_ref(pkg);
+                if !carried.contains(&formatted) {
+                    carried.push(formatted);
+                }
+            }
             (
-                render_flake(project_name, channel, packages, user_packages),
+                render_flake(project_name, channel, packages, env, &carried),
                 FlakeOutcome::Overwritten,
             )
         } else {
@@ -272,7 +456,7 @@ pub fn write_flake(
         }
     } else {
         (
-            render_flake(project_name, channel, packages, user_packages),
+            render_flake(project_name, channel, packages, env, user_packages),
             FlakeOutcome::Created,
         )
     };
@@ -392,11 +576,14 @@ mod tests {
         let flake_path = tmp.path().join("flake.nix");
         let packages = vec!["python3".to_string(), "uv".to_string()];
 
+        let mut env = BTreeMap::new();
+        env.insert("UV_PYTHON_DOWNLOADS".to_string(), "\"never\"".to_string());
         let outcome = write_flake(
             &flake_path,
             "my-app",
             "nixos-unstable",
             &packages,
+            &env,
             &[],
             false,
             |_| Ok(false),
@@ -410,6 +597,12 @@ mod tests {
         let initial = fs::read_to_string(&flake_path).unwrap();
         assert!(initial.contains("description = \"my-app dev environment\";"));
         assert!(initial.contains("nixpkgs.lib.genAttrs"));
+        assert!(initial.contains(
+            "formatter = forAllSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);"
+        ));
+        assert!(initial.contains("env = managedEnv;"));
+        assert!(initial.contains("UV_PYTHON_DOWNLOADS = \"never\";"));
+        assert!(initial.contains("userPackages = [ ];"));
         assert_eq!(
             fs::read_to_string(tmp.path().join(".envrc")).unwrap(),
             "use flake\n"
@@ -417,7 +610,7 @@ mod tests {
 
         let customized = initial
             .replace(
-                "userPackages = [\n          ];",
+                "userPackages = [ ];",
                 "userPackages = [\n            pkgs.ripgrep\n          ];",
             )
             .replace(
@@ -433,12 +626,16 @@ mod tests {
             "my-app",
             "nixos-unstable",
             &next_packages,
+            &env,
             &extra_user,
             false,
             |_| Ok(false),
         )
         .unwrap();
-        assert_eq!(outcome2, FlakeOutcome::UpdatedMarkers);
+        assert_eq!(
+            outcome2,
+            FlakeOutcome::UpdatedMarkers { env_skipped: false }
+        );
 
         let updated = fs::read_to_string(&flake_path).unwrap();
         assert!(updated.contains("pkgs.gopls"));
@@ -446,6 +643,7 @@ mod tests {
         assert_eq!(updated.matches("ripgrep").count(), 1);
         assert!(updated.contains("pkgs.fd"));
         assert!(updated.contains("shellHook = \"echo ready\";"));
+        assert!(updated.contains("UV_PYTHON_DOWNLOADS = \"never\";"));
     }
 
     #[test]
@@ -472,12 +670,14 @@ mod tests {
             "mlir-app",
             "nixos-unstable",
             &["clang".to_string()],
+            &BTreeMap::new(),
             &[
                 "llvmPackages.mlir".to_string(),
                 "pkgs.llvmPackages.libllvm".to_string(),
             ],
         );
-        assert!(rendered.contains("managedPackages = [\n            pkgs.clang\n          ];"));
+        assert!(rendered.contains("managedPackages = [ pkgs.clang ];"));
+        assert!(rendered.contains("managedEnv = { };"));
         assert!(rendered.contains("userPackages = [\n            pkgs.llvmPackages.mlir\n            pkgs.llvmPackages.libllvm\n          ];"));
         assert!(!rendered.contains("with pkgs;"));
     }
@@ -501,11 +701,130 @@ mod tests {
             "my-app",
             "nixpkgs",
             &["rustup".to_string()],
+            &BTreeMap::new(),
             &["ripgrep".to_string()],
         );
         assert!(rendered.contains("nixpkgs.url = \"nixpkgs\";"));
         assert!(rendered.contains("forAllSystems = nixpkgs.lib.genAttrs supportedSystems;"));
         assert!(rendered.contains("ripgrep"));
+    }
+
+    #[test]
+    fn collects_env_first_selection_wins() {
+        let selections = vec![
+            Selection {
+                packages: vec!["clang"],
+                env: vec![("CC", "\"clang\""), ("CXX", "\"clang++\"")],
+                toolchain_id: Some("llvm"),
+            },
+            Selection {
+                packages: vec!["go"],
+                env: vec![("GOTOOLCHAIN", "\"local\""), ("CC", "\"gcc\"")],
+                toolchain_id: Some("go"),
+            },
+        ];
+        let env = collect_env(&selections);
+        assert_eq!(env.keys().collect::<Vec<_>>(), ["CC", "CXX", "GOTOOLCHAIN"]);
+        assert_eq!(env["CC"], "\"clang\"");
+    }
+
+    #[test]
+    fn renders_nixfmt_style_lists_and_attrs() {
+        let mut env = BTreeMap::new();
+        env.insert(
+            "RUST_SRC_PATH".to_string(),
+            "\"${pkgs.rustPlatform.rustLibSrc}\"".to_string(),
+        );
+        let rendered = render_flake(
+            "say \"hi\" ${x}",
+            "nixos-unstable",
+            &["cargo".to_string(), "rustc".to_string()],
+            &env,
+            &[],
+        );
+        assert!(rendered.contains("description = \"say \\\"hi\\\" \\${x} dev environment\";"));
+        assert!(rendered.contains("nixpkgs.url = \"github:NixOS/nixpkgs/nixos-unstable\";"));
+        assert!(rendered.contains("{ nixpkgs, ... }:"));
+        assert!(rendered.contains(
+            "managedPackages = [\n            pkgs.cargo\n            pkgs.rustc\n          ];"
+        ));
+        assert!(rendered.contains(
+            "managedEnv = {\n            RUST_SRC_PATH = \"${pkgs.rustPlatform.rustLibSrc}\";\n          };"
+        ));
+        assert!(rendered.contains("userPackages = [ ];"));
+    }
+
+    #[test]
+    fn merge_skips_env_for_legacy_flakes() {
+        let legacy = "        # flint:managed-start\n        managedPackages = [\n          pkgs.go\n        ];\n        # flint:managed-end\n        in { default = pkgs.mkShell { packages = managedPackages; }; }\n";
+        let mut env = BTreeMap::new();
+        env.insert("GOTOOLCHAIN".to_string(), "\"local\"".to_string());
+
+        let (merged, skipped) =
+            merge_managed_block(legacy, &["go".to_string(), "gopls".to_string()], &env).unwrap();
+        assert!(skipped);
+        assert!(!merged.contains("managedEnv"));
+        assert!(merged.contains("pkgs.gopls"));
+
+        let (_, skipped_empty) =
+            merge_managed_block(legacy, &["go".to_string()], &BTreeMap::new()).unwrap();
+        assert!(!skipped_empty);
+    }
+
+    #[test]
+    fn merges_into_inline_user_packages() {
+        let flake = "  let\n    userPackages = [ ];\n  in\n";
+        let merged = merge_user_packages(flake, &["fd".to_string(), "ripgrep".to_string()]);
+        assert_eq!(
+            merged,
+            "  let\n    userPackages = [\n      pkgs.fd\n      pkgs.ripgrep\n    ];\n  in\n"
+        );
+
+        let single = "    userPackages = [ (python3.withPackages (p: [ p.numpy ])) ];\n";
+        let merged = merge_user_packages(single, &["fd".to_string()]);
+        assert_eq!(
+            merged,
+            "    userPackages = [\n      (python3.withPackages (p: [ p.numpy ]))\n      pkgs.fd\n    ];\n"
+        );
+
+        let one = merge_user_packages("  userPackages = [ ];\n", &["fd".to_string()]);
+        assert_eq!(one, "  userPackages = [ pkgs.fd ];\n");
+    }
+
+    #[test]
+    fn force_regenerates_legacy_flake_and_keeps_user_packages() {
+        let tmp = TempDir::new().unwrap();
+        let flake_path = tmp.path().join("flake.nix");
+        fs::write(
+            &flake_path,
+            "{\n  # flint:managed-start\n  managedPackages = with pkgs; [ rustup ];\n  # flint:managed-end\n  userPackages = with pkgs; [\n    ripgrep # search\n    pkgs.fd\n  ];\n}\n",
+        )
+        .unwrap();
+        let mut env = BTreeMap::new();
+        env.insert("GOTOOLCHAIN".to_string(), "\"local\"".to_string());
+
+        let outcome = write_flake(
+            &flake_path,
+            "app",
+            "nixos-unstable",
+            &["go".to_string()],
+            &env,
+            &["jq".to_string(), "fd".to_string()],
+            true,
+            |_| Ok(false),
+        )
+        .unwrap();
+        assert_eq!(outcome, FlakeOutcome::Overwritten);
+
+        let flake = fs::read_to_string(&flake_path).unwrap();
+        assert!(flake.contains("formatter = forAllSystems"));
+        assert!(flake.contains("GOTOOLCHAIN = \"local\";"));
+        assert!(flake.contains("managedPackages = [ pkgs.go ];"));
+        assert!(flake.contains(
+            "userPackages = [\n            pkgs.ripgrep\n            pkgs.fd\n            pkgs.jq\n          ];"
+        ));
+        assert!(!flake.contains("with pkgs;"));
+        assert!(!flake.contains("rustup"));
     }
 
     #[test]

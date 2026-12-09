@@ -10,11 +10,13 @@ use clap::Parser;
 use cli::{Cli, Commands, InitArgs, PreviewArgs};
 use console::style;
 use generator::{
-    collect_packages, ensure_direnv_gitignored, generate_envrc, generate_flake_lock, git_tracked,
-    merge_managed_block, merge_user_packages, render_flake, write_flake, FlakeOutcome, GitOutcome,
-    LockOutcome,
+    collect_env, collect_packages, ensure_direnv_gitignored, generate_envrc, generate_flake_lock,
+    git_tracked, merge_managed_block, merge_user_packages, render_flake, write_flake, FlakeOutcome,
+    GitOutcome, LockOutcome,
 };
-use prompt::{auto_select, prompt_git_stage, prompt_overwrite_existing, prompt_selections};
+use prompt::{
+    auto_select, prompt_git_stage, prompt_overwrite_existing, prompt_selections, InitSelection,
+};
 use registry::print_supported_list;
 use scanner::scan_project;
 use std::fs;
@@ -46,6 +48,30 @@ fn resolve_target_dir(path: &Path) -> Result<std::path::PathBuf> {
         .with_context(|| format!("Failed to resolve target directory {}", path.display()))
 }
 
+fn warn_env_skipped() {
+    eprintln!(
+        "{} existing flake.nix does not use `managedEnv`; devShell env vars were skipped \
+         (re-run with --force to regenerate it in the current layout; userPackages are kept)",
+        style("Note:").yellow().bold()
+    );
+}
+
+/// rustup downloads generic dynamically-linked toolchains, which NixOS cannot
+/// run without nix-ld.
+fn warn_rustup_on_nixos(selection: &InitSelection) {
+    let uses_rustup = selection
+        .managed
+        .iter()
+        .any(|sel| sel.toolchain_id == Some("rustup"));
+    if uses_rustup && Path::new("/etc/NIXOS").exists() {
+        eprintln!(
+            "{} rustup-managed toolchains need `programs.nix-ld.enable = true;` on NixOS \
+             (or pick the `nixpkgs` Rust toolchain)",
+            style("Note:").yellow().bold()
+        );
+    }
+}
+
 fn run_preview(args: PreviewArgs) -> Result<()> {
     let target = resolve_target_dir(&args.path)?;
     let project_name = target
@@ -54,8 +80,8 @@ fn run_preview(args: PreviewArgs) -> Result<()> {
         .filter(|s| !s.is_empty())
         .unwrap_or("project");
 
-    let cfg = config::resolve_run_config(!args.defaults)?;
-    let channel = &cfg.nixpkgs_channel;
+    let cfg = config::resolve_run_config(!args.defaults && args.channel.is_none())?;
+    let channel = args.channel.as_deref().unwrap_or(&cfg.nixpkgs_channel);
     let scan = scan_project(&target)?;
 
     println!(
@@ -147,17 +173,32 @@ fn run_preview(args: PreviewArgs) -> Result<()> {
     }
 
     let packages = collect_packages(&selection.managed);
+    let env = collect_env(&selection.managed);
     let flake_path = target.join("flake.nix");
+    let fresh = || {
+        render_flake(
+            project_name,
+            channel,
+            &packages,
+            &env,
+            &selection.user_packages,
+        )
+    };
     let preview = if flake_path.exists() {
         let existing = fs::read_to_string(&flake_path)?;
-        merge_managed_block(&existing, &packages)
-            .map(|merged| merge_user_packages(&merged, &selection.user_packages))
-            .unwrap_or_else(|| {
-                render_flake(project_name, channel, &packages, &selection.user_packages)
-            })
+        match merge_managed_block(&existing, &packages, &env) {
+            Some((merged, env_skipped)) => {
+                if env_skipped {
+                    warn_env_skipped();
+                }
+                merge_user_packages(&merged, &selection.user_packages)
+            }
+            None => fresh(),
+        }
     } else {
-        render_flake(project_name, channel, &packages, &selection.user_packages)
+        fresh()
     };
+    warn_rustup_on_nixos(&selection);
 
     println!("\n{}", style("flake.nix preview:").bold().cyan());
     print!("{preview}");
@@ -172,8 +213,8 @@ fn run_init(args: InitArgs) -> Result<()> {
         .filter(|s| !s.is_empty())
         .unwrap_or("project");
 
-    let cfg = config::resolve_run_config(!args.defaults)?;
-    let channel = &cfg.nixpkgs_channel;
+    let cfg = config::resolve_run_config(!args.defaults && args.channel.is_none())?;
+    let channel = args.channel.as_deref().unwrap_or(&cfg.nixpkgs_channel);
     let create_envrc = cfg.create_envrc && !args.no_envrc;
     let generate_lock = cfg.generate_lock && !args.no_lock;
 
@@ -197,6 +238,7 @@ fn run_init(args: InitArgs) -> Result<()> {
     }
 
     let packages = collect_packages(&selection.managed);
+    let env = collect_env(&selection.managed);
     let flake_path = target.join("flake.nix");
 
     let outcome = write_flake(
@@ -204,6 +246,7 @@ fn run_init(args: InitArgs) -> Result<()> {
         project_name,
         channel,
         &packages,
+        &env,
         &selection.user_packages,
         args.force,
         prompt_overwrite_existing,
@@ -211,7 +254,7 @@ fn run_init(args: InitArgs) -> Result<()> {
 
     let action = match outcome {
         FlakeOutcome::Created => "Created",
-        FlakeOutcome::UpdatedMarkers => "Updated managed packages in",
+        FlakeOutcome::UpdatedMarkers { .. } => "Updated managed packages in",
         FlakeOutcome::Overwritten => "Overwrote",
     };
 
@@ -234,6 +277,19 @@ fn run_init(args: InitArgs) -> Result<()> {
             selection.user_packages.join(", ")
         );
     }
+    if !env.is_empty() {
+        let names: Vec<&str> = env.keys().map(String::as_str).collect();
+        if matches!(outcome, FlakeOutcome::UpdatedMarkers { env_skipped: true }) {
+            warn_env_skipped();
+        } else {
+            println!(
+                "{} devShell env: {}",
+                style("Set").green().bold(),
+                names.join(", ")
+            );
+        }
+    }
+    warn_rustup_on_nixos(&selection);
 
     if create_envrc {
         match generate_envrc(&target) {

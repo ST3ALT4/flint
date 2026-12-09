@@ -33,6 +33,7 @@ fn flint_init_help_lists_expected_flags() {
     assert!(stdout.contains("--pkg"));
     assert!(stdout.contains("--no-envrc"));
     assert!(stdout.contains("--no-lock"));
+    assert!(stdout.contains("--channel"));
     assert!(!stdout.contains("--dry-run"));
     assert!(!stdout.contains("--no-git"));
 }
@@ -77,9 +78,22 @@ fn flint_preview_shows_detected_summary_and_rendered_flake() {
     assert!(stdout.contains("frontend/package.json"));
     assert!(stdout.contains("just (task runner)"));
     assert!(!stdout.contains("Rust"));
-    assert!(stdout.contains("nixpkgs.url = \"nixpkgs\";"));
+    assert!(stdout.contains("nixpkgs.url = \"github:NixOS/nixpkgs/nixos-unstable\";"));
+    assert!(stdout.contains("formatter = forAllSystems"));
+    assert!(stdout.contains("POETRY_VIRTUALENVS_PREFER_ACTIVE_PYTHON = \"true\";"));
     assert!(stdout.contains("ripgrep"));
     assert!(!tmp.path().join("flake.nix").exists());
+
+    let pinned = Command::new(bin())
+        .arg("preview")
+        .arg(tmp.path())
+        .args(["--defaults", "--channel", "nixos-26.05"])
+        .env("XDG_CONFIG_HOME", cfg_home.path())
+        .output()
+        .unwrap();
+    assert!(pinned.status.success());
+    let pinned_out = String::from_utf8_lossy(&pinned.stdout);
+    assert!(pinned_out.contains("nixpkgs.url = \"github:NixOS/nixpkgs/nixos-26.05\";"));
 }
 
 #[test]
@@ -112,7 +126,8 @@ fn flint_default_init_yes_writes_flake_envrc_without_git_staging_and_preserves_u
     let flake = fs::read_to_string(tmp.path().join("flake.nix")).unwrap();
     assert!(flake.contains("python3"));
     assert!(flake.contains("uv"));
-    assert!(flake.contains("ripgrep"));
+    assert!(flake.contains("userPackages = [ pkgs.ripgrep ];"));
+    assert!(flake.contains("UV_PYTHON_DOWNLOADS = \"never\";"));
     assert_eq!(
         fs::read_to_string(tmp.path().join(".envrc")).unwrap(),
         "use flake\n"
@@ -154,4 +169,5 @@ fn flint_default_init_yes_writes_flake_envrc_without_git_staging_and_preserves_u
     assert!(flake2.contains("pkgs.llvmPackages.libllvm"));
     assert!(!flake2.contains("pkgs.pkgs."));
     assert!(!flake2.contains("with pkgs;"));
+    assert!(flake2.contains("userPackages = [\n            pkgs.ripgrep\n            pkgs.fd\n"));
 }

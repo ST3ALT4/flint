@@ -40,6 +40,11 @@ pub struct PreviewArgs {
     /// Add an extra nixpkgs package to userPackages (repeatable)
     #[arg(long = "pkg", value_name = "PACKAGE")]
     pub extra_packages: Vec<String>,
+
+    /// Override the nixpkgs branch, channel, or flake URL for this run
+    /// (e.g. nixos-unstable, nixos-26.11, github:NixOS/nixpkgs/<rev>)
+    #[arg(long, value_name = "CHANNEL")]
+    pub channel: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -52,13 +57,19 @@ pub struct InitArgs {
     #[arg(long)]
     pub defaults: bool,
 
-    /// Overwrite an existing flake.nix even if it has no flint markers
+    /// Regenerate flake.nix from scratch, even if it already has flint markers,
+    /// keeping existing userPackages
     #[arg(long)]
     pub force: bool,
 
     /// Add an extra nixpkgs package to userPackages (repeatable)
     #[arg(long = "pkg", value_name = "PACKAGE")]
     pub extra_packages: Vec<String>,
+
+    /// Override the nixpkgs branch, channel, or flake URL for this run
+    /// (e.g. nixos-unstable, nixos-26.11, github:NixOS/nixpkgs/<rev>)
+    #[arg(long, value_name = "CHANNEL")]
+    pub channel: Option<String>,
 
     /// Skip creating .envrc for this run
     #[arg(long)]

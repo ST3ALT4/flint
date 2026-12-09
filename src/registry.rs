@@ -14,6 +14,9 @@ pub struct ToolchainOption {
     pub id: &'static str,
     pub label: &'static str,
     pub packages: &'static [&'static str],
+    /// devShell environment variables as `(NAME, raw Nix expression)` pairs,
+    /// rendered into `managedEnv` and passed to `pkgs.mkShell { env = ...; }`.
+    pub env: &'static [(&'static str, &'static str)],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -91,16 +94,22 @@ pub static REGISTRY: &[LanguageSpec] = &[
                 id: "uv",
                 label: "uv (python3 + uv)",
                 packages: &["python3", "uv"],
+                env: &[
+                    ("UV_PYTHON_DOWNLOADS", r#""never""#),
+                    ("UV_PYTHON", r#""${pkgs.python3}/bin/python3""#),
+                ],
             },
             ToolchainOption {
                 id: "poetry",
                 label: "Poetry (python3 + poetry)",
                 packages: &["python3", "poetry"],
+                env: &[("POETRY_VIRTUALENVS_PREFER_ACTIVE_PYTHON", r#""true""#)],
             },
             ToolchainOption {
                 id: "pdm",
                 label: "PDM (python3 + pdm)",
                 packages: &["python3", "pdm"],
+                env: &[("PDM_PYTHON", r#""${pkgs.python3}/bin/python3""#)],
             },
             ToolchainOption {
                 id: "pip",
@@ -110,11 +119,13 @@ pub static REGISTRY: &[LanguageSpec] = &[
                     "python3Packages.pip",
                     "python3Packages.virtualenv",
                 ],
+                env: &[("PIP_DISABLE_PIP_VERSION_CHECK", r#""1""#)],
             },
             ToolchainOption {
                 id: "conda",
                 label: "conda-compatible (micromamba)",
                 packages: &["micromamba"],
+                env: &[],
             },
         ],
         manifests: &[
@@ -170,11 +181,13 @@ pub static REGISTRY: &[LanguageSpec] = &[
                 id: "llvm",
                 label: "LLVM / Clang (clang + lld + lldb)",
                 packages: &["clang", "lld", "lldb"],
+                env: &[("CC", r#""clang""#), ("CXX", r#""clang++""#)],
             },
             ToolchainOption {
                 id: "gcc",
                 label: "GCC (gcc + gdb + gnumake)",
                 packages: &["gcc", "gdb", "gnumake"],
+                env: &[],
             },
         ],
         manifests: &[
@@ -205,11 +218,13 @@ pub static REGISTRY: &[LanguageSpec] = &[
                 id: "nixpkgs",
                 label: "nixpkgs (rustc + cargo + rust-analyzer + clippy + rustfmt)",
                 packages: &["rustc", "cargo", "rust-analyzer", "clippy", "rustfmt"],
+                env: &[("RUST_SRC_PATH", r#""${pkgs.rustPlatform.rustLibSrc}""#)],
             },
             ToolchainOption {
                 id: "rustup",
                 label: "rustup (manage toolchains via rustup)",
                 packages: &["rustup"],
+                env: &[],
             },
         ],
         manifests: &[
@@ -240,26 +255,31 @@ pub static REGISTRY: &[LanguageSpec] = &[
                 id: "npm",
                 label: "Node.js + npm (nodejs)",
                 packages: &["nodejs"],
+                env: &[],
             },
             ToolchainOption {
                 id: "pnpm",
                 label: "Node.js + pnpm (nodejs + pnpm)",
                 packages: &["nodejs", "pnpm"],
+                env: &[],
             },
             ToolchainOption {
                 id: "bun",
                 label: "Bun (bun)",
                 packages: &["bun"],
+                env: &[],
             },
             ToolchainOption {
                 id: "yarn",
                 label: "Node.js + Yarn (nodejs + yarn)",
                 packages: &["nodejs", "yarn"],
+                env: &[],
             },
             ToolchainOption {
                 id: "deno",
                 label: "Deno (deno)",
                 packages: &["deno"],
+                env: &[("DENO_NO_UPDATE_CHECK", r#""1""#)],
             },
         ],
         manifests: &[
@@ -314,6 +334,7 @@ pub static REGISTRY: &[LanguageSpec] = &[
             id: "go",
             label: "Go (go + gopls)",
             packages: &["go", "gopls"],
+            env: &[("GOTOOLCHAIN", r#""local""#)],
         }],
         manifests: &[
             ManifestRule {
@@ -342,6 +363,7 @@ pub static REGISTRY: &[LanguageSpec] = &[
             id: "zig",
             label: "Zig (zig + zls)",
             packages: &["zig", "zls"],
+            env: &[],
         }],
         manifests: &[
             ManifestRule {
@@ -366,16 +388,19 @@ pub static REGISTRY: &[LanguageSpec] = &[
                 id: "maven",
                 label: "JDK 21 + Maven (jdk21 + maven)",
                 packages: &["jdk21", "maven"],
+                env: &[("JAVA_HOME", r#""${pkgs.jdk21.home}""#)],
             },
             ToolchainOption {
                 id: "gradle",
                 label: "JDK 21 + Gradle (jdk21 + gradle)",
                 packages: &["jdk21", "gradle"],
+                env: &[("JAVA_HOME", r#""${pkgs.jdk21.home}""#)],
             },
             ToolchainOption {
                 id: "jdk",
                 label: "JDK 21 only (jdk21)",
                 packages: &["jdk21"],
+                env: &[("JAVA_HOME", r#""${pkgs.jdk21.home}""#)],
             },
         ],
         manifests: &[
@@ -424,10 +449,17 @@ pub fn print_supported_list() {
             } else {
                 ""
             };
+            let env_tag = if tc.env.is_empty() {
+                String::new()
+            } else {
+                let names: Vec<&str> = tc.env.iter().map(|(name, _)| *name).collect();
+                format!(" (env: {})", names.join(", "))
+            };
             println!(
-                "    - {:<8} -> {}{}",
+                "    - {:<8} -> {}{}{}",
                 tc.id,
                 tc.packages.join(", "),
+                env_tag,
                 default_tag
             );
         }

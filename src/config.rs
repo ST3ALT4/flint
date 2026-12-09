@@ -5,12 +5,12 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const DEFAULT_CHANNEL: &str = "nixpkgs";
+const DEFAULT_CHANNEL: &str = "nixos-unstable";
 const CHANNEL_PRESETS: &[(&str, &str)] = &[
-    ("nixpkgs", "nixpkgs (system)"),
-    ("nixos-unstable", "nixos-unstable"),
-    ("nixos-25.05", "nixos-25.05"),
-    ("nixos-24.11", "nixos-24.11"),
+    ("nixos-unstable", "nixos-unstable (recommended)"),
+    ("nixos-26.11", "nixos-26.11 (stable)"),
+    ("nixos-26.05", "nixos-26.05"),
+    ("nixpkgs", "nixpkgs (system flake registry)"),
     ("", "Custom branch/channel or URL..."),
 ];
 
@@ -86,7 +86,7 @@ pub fn save_to(path: &Path, cfg: &Config) -> Result<()> {
 }
 
 /// Loads global config if present; when `interactive` is true, prompts whether
-/// to use the found/default config or override `nixpkgs` and `flake-utils` for this run.
+/// to use the found/default config or override the `nixpkgs` source for this run.
 pub fn resolve_run_config(interactive: bool) -> Result<Config> {
     let path = config_path()?;
     let cfg = if let Some(existing) = load_from(&path)? {
@@ -144,7 +144,10 @@ fn prompt_nixpkgs_source(current: &str) -> Result<String> {
         .position(|(value, _)| !value.is_empty() && *value == current)
         .unwrap_or_else(|| {
             if current == "system" {
-                0
+                CHANNEL_PRESETS
+                    .iter()
+                    .position(|(value, _)| *value == "nixpkgs")
+                    .unwrap_or(0)
             } else {
                 CHANNEL_PRESETS.len() - 1
             }
@@ -208,9 +211,9 @@ mod tests {
     }
 
     #[test]
-    fn default_config_uses_system_nixpkgs_and_generates_lock() {
+    fn default_config_uses_nixos_unstable_and_generates_lock() {
         let cfg = Config::default();
-        assert_eq!(cfg.nixpkgs_channel, "nixpkgs");
+        assert_eq!(cfg.nixpkgs_channel, "nixos-unstable");
         assert!(cfg.create_envrc);
         assert!(cfg.generate_lock);
     }

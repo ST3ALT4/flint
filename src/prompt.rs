@@ -8,6 +8,9 @@ use std::path::Path;
 #[derive(Debug, Clone)]
 pub struct Selection {
     pub packages: Vec<&'static str>,
+    pub env: Vec<(&'static str, &'static str)>,
+    /// Toolchain id this selection came from (`None` for dev tools).
+    pub toolchain_id: Option<&'static str>,
 }
 
 impl Selection {
@@ -18,12 +21,18 @@ impl Selection {
                 packages.push(pkg);
             }
         }
-        Self { packages }
+        Self {
+            packages,
+            env: toolchain.env.to_vec(),
+            toolchain_id: Some(toolchain.id),
+        }
     }
 
     pub fn from_tool(tool: &DetectedTool) -> Self {
         Self {
             packages: tool.spec.packages.to_vec(),
+            env: Vec::new(),
+            toolchain_id: None,
         }
     }
 }
